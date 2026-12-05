@@ -440,6 +440,30 @@ pub extern "C" fn tgb_engine_preview_len(ptr: *const TgbEngine) -> usize {
 }
 
 #[no_mangle]
+pub extern "C" fn tgb_engine_copy_preview(
+    ptr: *const TgbEngine,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> isize {
+    if ptr.is_null() || out_buf.is_null() || out_cap == 0 {
+        return -1;
+    }
+    let eng = unsafe { &*ptr };
+    let snapshot = match eng.state.lock() {
+        Ok(s) => s.last_ascii_preview.clone(),
+        Err(_) => return -1,
+    };
+    let bytes = snapshot.as_bytes();
+    if bytes.len() > out_cap {
+        return -1;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+    }
+    bytes.len() as isize
+}
+
+#[no_mangle]
 pub extern "C" fn tgb_engine_send_cmd(
     ptr: *mut TgbEngine,
     json_ptr: *const c_char,
