@@ -56,7 +56,7 @@ impl DoubleBuffer {
         }
     }
 
-    fn publish_rgba<F>(&mut self, tab_id: TabId, fill: F) -> Result<FrameMeta, String>
+    fn fill_back_and_ready<F>(&mut self, tab_id: TabId, fill: F) -> Result<FrameMeta, String>
     where
         F: FnOnce(u32, u32, &mut [u8]) -> Result<(), String>,
     {
@@ -79,7 +79,7 @@ impl DoubleBuffer {
     }
 
     fn publish_stub_pattern(&mut self, tab_id: TabId, tick: u8) -> FrameMeta {
-        self.publish_rgba(tab_id, |w, h, dst| {
+        self.fill_back_and_ready(tab_id, |w, h, dst| {
             let stride = (w as usize).saturating_mul(4);
             for y in 0..h {
                 for x in 0..w {
@@ -169,44 +169,44 @@ impl Drop for TgbEngine {
     }
 }
 
-fn emit_frame_for_tab(
+fn emit_frame(
     state: &Arc<Mutex<SharedState>>,
     efd: c_int,
     tab_id: TabId,
-    #[cfg(feature = "real-servo")] bridge: &mut servo_backend::RealServoFrameBridge,
+    #[cfg(feature = "real-servo")] engine: &mut servo_backend::ServoEngineWrapper,
 ) {
     #[cfg(feature = "real-servo")]
-    let res = {
+    let ok = {
         let mut s = state.lock().unwrap();
-        let meta_res = s.buf.publish_rgba(tab_id, |w, h, dst| {
-            bridge.render_frame_rgba(w, h, dst)
-        });
-        match meta_res {
+        match s
+            .buf
+            .fill_back_and_ready(tab_id, |w, h, dst| engine.render_frame(w, h, dst))
+        {
             Ok(meta) => {
                 s.events.push_back(Event::FrameReady(meta));
-                Ok(())
+                true
             }
             Err(msg) => {
                 s.events.push_back(Event::Error {
                     tab_id: Some(tab_id),
                     message: msg,
                 });
-                Err(())
+                true
             }
         }
     };
 
     #[cfg(not(feature = "real-servo"))]
-    let res: Result<(), ()> = {
+    let ok = {
         let mut s = state.lock().unwrap();
         s.tick = s.tick.wrapping_add(16);
         let t = s.tick;
         let meta = s.buf.publish_stub_pattern(tab_id, t);
         s.events.push_back(Event::FrameReady(meta));
-        Ok(())
+        true
     };
 
-    if res.is_ok() {
+    if ok {
         let val: u64 = 1;
         unsafe {
             let _ = libc::write(
@@ -240,8 +240,8 @@ pub extern "C" fn tgb_engine_new(width: u32, height: u32) -> *mut TgbEngine {
 
     let worker = thread::spawn(move || {
         #[cfg(feature = "real-servo")]
-        let mut bridge = match servo_backend::RealServoFrameBridge::new(w_init, h_init) {
-            Ok(b) => b,
+        let mut engine = match servo_backend::ServoEngineWrapper::new(w_init, h_init) {
+            Ok(e) => e,
             Err(err) => {
                 if let Ok(mut s) = st_c.lock() {
                     s.events.push_back(Event::Error {
@@ -258,50 +258,50 @@ pub extern "C" fn tgb_engine_new(width: u32, height: u32) -> *mut TgbEngine {
             match next_cmd {
                 Some(Command::Navigate { tab_id, url }) => {
                     #[cfg(feature = "real-servo")]
-                    bridge.navigate(&url);
+                    engine.navigate(&url);
 
                     if let Ok(mut s) = st_c.lock() {
                         s.events.push_back(Event::UrlChanged { tab_id, url });
                     }
-                    emit_frame_for_tab(
+                    emit_frame(
                         &st_c,
                         efd,
                         tab_id,
                         #[cfg(feature = "real-servo")]
-                        &mut bridge,
+                        &mut engine,
                     );
                 }
                 Some(Command::Resize { tab_id, width, height }) => {
                     let nw = width.max(1);
                     let nh = height.max(1);
                     #[cfg(feature = "real-servo")]
-                    bridge.resize(nw, nh);
+                    engine.resize(nw, nh);
                     if let Ok(mut s) = st_c.lock() {
                         s.buf.resize(nw, nh);
                     }
-                    emit_frame_for_tab(
+                    emit_frame(
                         &st_c,
                         efd,
                         tab_id,
                         #[cfg(feature = "real-servo")]
-                        &mut bridge,
+                        &mut engine,
                     );
                 }
                 Some(Command::Scroll { tab_id, dx, dy }) => {
                     #[cfg(feature = "real-servo")]
-                    bridge.scroll(dx, dy);
+                    engine.scroll(dx, dy);
                     let _ = (dx, dy);
-                    emit_frame_for_tab(
+                    emit_frame(
                         &st_c,
                         efd,
                         tab_id,
                         #[cfg(feature = "real-servo")]
-                        &mut bridge,
+                        &mut engine,
                     );
                 }
                 Some(Command::TextInput { tab_id, text }) => {
                     #[cfg(feature = "real-servo")]
-                    bridge.text_input(&text);
+                    engine.text_input(&text);
                     let _ = (tab_id, text);
                 }
                 Some(Command::Shutdown) => {
@@ -315,13 +315,12 @@ pub extern "C" fn tgb_engine_new(width: u32, height: u32) -> *mut TgbEngine {
         }
     });
 
-    let engine = Box::new(TgbEngine {
+    Box::into_raw(Box::new(TgbEngine {
         efd,
         running,
         state,
         worker: Some(worker),
-    });
-    Box::into_raw(engine)
+    }))
 }
 
 #[no_mangle]
