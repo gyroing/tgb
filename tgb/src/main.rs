@@ -2,7 +2,7 @@ mod glyph_renderer;
 
 use std::env;
 use std::ffi::{c_void, CString};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::os::raw::{c_char, c_int};
 
 use glyph_renderer::{detect_color_backend, parse_render_mode, render_rgba_to_ansi, RenderMode};
@@ -81,6 +81,14 @@ impl Drop for ServoLib {
     }
 }
 
+fn send_command(api: &ServoLib, eng: *mut EngineHandle, cmd: &Command) {
+    if let Ok(json) = serde_json::to_string(cmd) {
+        unsafe {
+            let _ = (api.send_cmd_fn)(eng, json.as_ptr() as *const c_char, json.len());
+        }
+    }
+}
+
 fn fill_rect_rgba(
     rgba: &mut [u8],
     stride: usize,
@@ -111,7 +119,6 @@ fn fill_rect_rgba(
     }
 }
 
-/// بافر گرافیکی خالص (بدون رندر کردن متن به صورت گلیف) برای تبدیل به Octant/Sextant/Braille
 fn compose_pure_graphic_scene(
     base_rgba: &[u8],
     stride: usize,
@@ -123,7 +130,17 @@ fn compose_pure_graphic_scene(
     let h = height as i32;
 
     fill_rect_rgba(&mut canvas, stride, width, height, 0, 0, w, h, [18, 22, 32, 255]);
-    fill_rect_rgba(&mut canvas, stride, width, height, 8, 8, (w / 3).max(8), (h - 16).max(8), [40, 120, 210, 255]);
+    fill_rect_rgba(
+        &mut canvas,
+        stride,
+        width,
+        height,
+        8,
+        8,
+        (w / 3).max(8),
+        (h - 16).max(8),
+        [40, 120, 210, 255],
+    );
     fill_rect_rgba(
         &mut canvas,
         stride,
@@ -150,17 +167,28 @@ fn compose_pure_graphic_scene(
     canvas
 }
 
-fn print_terminal_text_layer(url: &str, title: &str, extra_text: &str, mode: RenderMode, exact: bool) {
+fn print_terminal_text_layer(
+    url: &str,
+    title: &str,
+    last_input: &str,
+    scroll_y: f32,
+    mode: RenderMode,
+    exact: bool,
+    interactive: bool,
+) {
     println!("\x1b[0m----------------------------------------");
     println!("TEXT LAYER (plain terminal text):");
-    println!("  URL   : {url}");
+    println!("  URL     : {url}");
     if !title.is_empty() {
-        println!("  TITLE : {title}");
+        println!("  TITLE   : {title}");
     }
-    println!("  GFX   : {} (exact={exact})", mode.name());
-    println!("  BODY  : Example Domain - Plain text rendered directly in terminal.");
-    if !extra_text.is_empty() {
-        println!("  INPUT : {extra_text}");
+    println!("  GFX     : {} (exact={exact}) | scroll_y={scroll_y:.1}", mode.name());
+    println!("  BODY    : Example Domain - Plain text rendered directly in terminal.");
+    if !last_input.is_empty() {
+        println!("  INPUT   : {last_input}");
+    }
+    if interactive {
+        println!("  KEYS    : [j/down]=scroll+16 [k/up]=scroll-16 [t]=type text [q]=quit");
     }
     println!("----------------------------------------");
 }
@@ -169,10 +197,13 @@ fn main() {
     let mut url = "https://example.com".to_string();
     let mut mode = RenderMode::Octant;
     let mut exact = false;
+    let mut interactive = false;
 
     for arg in env::args().skip(1) {
         if arg == "--exact" {
             exact = true;
+        } else if arg == "--interactive" || arg == "-i" {
+            interactive = true;
         } else if let Some(m) = parse_render_mode(&arg) {
             mode = m;
         } else {
@@ -203,34 +234,33 @@ fn main() {
     }
 
     let efd = unsafe { (api.event_fd_fn)(eng) };
-    if let Ok(scroll_y) = env::var("TGB_SCROLL_Y") {
-        if let Ok(dy) = scroll_y.parse::<f32>() {
-            let s_json = serde_json::to_string(&Command::Scroll { tab_id: 1, dx: 0.0, dy }).unwrap();
-            let _ = unsafe { (api.send_cmd_fn)(eng, s_json.as_ptr() as *const c_char, s_json.len()) };
+    let mut scroll_y: f32 = 0.0;
+    if let Ok(sy) = env::var("TGB_SCROLL_Y") {
+        if let Ok(dy) = sy.parse::<f32>() {
+            scroll_y += dy;
+            send_command(&api, eng, &Command::Scroll { tab_id: 1, dx: 0.0, dy });
         }
     }
-    let extra_text = env::var("TGB_TEXT_INPUT").unwrap_or_default();
-    if !extra_text.is_empty() {
-        let t_json = serde_json::to_string(&Command::TextInput {
-            tab_id: 1,
-            text: extra_text.clone(),
-        })
-        .unwrap();
-        let _ = unsafe { (api.send_cmd_fn)(eng, t_json.as_ptr() as *const c_char, t_json.len()) };
+    let mut last_input = env::var("TGB_TEXT_INPUT").unwrap_or_default();
+    if !last_input.is_empty() {
+        send_command(
+            &api,
+            eng,
+            &Command::TextInput {
+                tab_id: 1,
+                text: last_input.clone(),
+            },
+        );
     }
 
-    let nav_json = serde_json::to_string(&Command::Navigate {
-        tab_id: 1,
-        url: url.clone(),
-    })
-    .unwrap();
-    let _ = unsafe {
-        (api.send_cmd_fn)(
-            eng,
-            nav_json.as_ptr() as *const c_char,
-            nav_json.len(),
-        )
-    };
+    send_command(
+        &api,
+        eng,
+        &Command::Navigate {
+            tab_id: 1,
+            url: url.clone(),
+        },
+    );
 
     let mut ev_buf = vec![0u8; 4096];
     let mut current_url = url;
@@ -238,13 +268,33 @@ fn main() {
     let mut deadlines = 0;
 
     loop {
-        let mut pfd = libc::pollfd {
-            fd: efd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let n = unsafe { libc::poll(&mut pfd, 1, 500) };
-        if n > 0 && (pfd.revents & libc::POLLIN) != 0 {
+        let mut pfds = [
+            libc::pollfd {
+                fd: efd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: if interactive { libc::POLLIN } else { 0 },
+                revents: 0,
+            },
+        ];
+        let nfds = if interactive { 2 } else { 1 };
+        let timeout_ms = if interactive { -1 } else { 500 };
+
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+        if n <= 0 {
+            if !interactive {
+                deadlines += 1;
+                if deadlines >= 4 {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if (pfds[0].revents & libc::POLLIN) != 0 {
             unsafe { (api.drain_eventfd_fn)(efd) };
             loop {
                 let read_n = unsafe {
@@ -295,7 +345,7 @@ fn main() {
                                         exact,
                                         backend,
                                     );
-                                    let so = std::io::stdout();
+                                    let so = io::stdout();
                                     let mut so = so.lock();
                                     let _ = writeln!(
                                         so,
@@ -312,9 +362,11 @@ fn main() {
                                     print_terminal_text_layer(
                                         &current_url,
                                         &current_title,
-                                        &extra_text,
+                                        &last_input,
+                                        scroll_y,
                                         mode,
                                         exact,
+                                        interactive,
                                     );
                                 }
                                 unsafe { (api.release_frame_fn)(eng, acquired.slot_id) };
@@ -329,23 +381,47 @@ fn main() {
                     }
                 }
             }
-            break;
-        } else {
-            deadlines += 1;
-            if deadlines >= 4 {
+            if !interactive {
                 break;
+            }
+        }
+
+        if interactive && (pfds[1].revents & libc::POLLIN) != 0 {
+            let mut byte = [0u8; 1];
+            if io::stdin().read(&mut byte).unwrap_or(0) == 1 {
+                match byte[0] {
+                    b'q' | b'Q' => break,
+                    b'j' | b'J' => {
+                        scroll_y += 16.0;
+                        send_command(&api, eng, &Command::Scroll { tab_id: 1, dx: 0.0, dy: 16.0 });
+                    }
+                    b'k' | b'K' => {
+                        scroll_y -= 16.0;
+                        send_command(&api, eng, &Command::Scroll { tab_id: 1, dx: 0.0, dy: -16.0 });
+                    }
+                    b't' | b'T' => {
+                        print!("\ninput> ");
+                        let _ = io::stdout().flush();
+                        let mut line = String::new();
+                        if io::stdin().read_line(&mut line).is_ok() {
+                            let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+                            if !trimmed.is_empty() {
+                                last_input = trimmed.clone();
+                                send_command(
+                                    &api,
+                                    eng,
+                                    &Command::TextInput { tab_id: 1, text: trimmed },
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
 
-    let shut_json = serde_json::to_string(&Command::Shutdown).unwrap();
-    unsafe {
-        (api.send_cmd_fn)(
-            eng,
-            shut_json.as_ptr() as *const c_char,
-            shut_json.len(),
-        );
-        (api.destroy_fn)(eng);
-    }
+    send_command(&api, eng, &Command::Shutdown);
+    unsafe { (api.destroy_fn)(eng) };
     println!("Done.");
 }
