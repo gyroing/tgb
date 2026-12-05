@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use dpi::PhysicalSize;
 use euclid::{Point2D, Rect, Size2D};
-use libservo::{
+use servo::{
     RenderingContext, ServoBuilder, SoftwareRenderingContext, WebViewBuilder, WebViewDelegate,
 };
 use url::Url;

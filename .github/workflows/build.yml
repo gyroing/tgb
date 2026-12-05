@@ -18,12 +18,15 @@ jobs:
             build-essential pkg-config cmake ninja-build clang llvm-dev libclang-dev \
             gperf python3 python3-pip libssl-dev libunwind-dev libgl1-mesa-dev \
             libosmesa6-dev libfontconfig1-dev libfreetype6-dev libharfbuzz-dev \
-            libdbus-1-dev libudev-dev
+            libdbus-1-dev libudev-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
 
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Build TGB with Servo
         run: cargo build --release
