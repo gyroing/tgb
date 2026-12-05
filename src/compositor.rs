@@ -22,6 +22,7 @@ impl Default for Cell {
 pub struct TextSpan {
     pub col: usize,
     pub row: usize,
+    pub max_cols: usize,
     pub text: String,
     pub fg: (u8, u8, u8),
     pub bg: Option<(u8, u8, u8)>,
@@ -34,6 +35,7 @@ pub struct HybridCompositor {
     back: Vec<Cell>,
     out: Vec<u8>,
     force_full: bool,
+    clear_screen: bool,
 }
 
 impl HybridCompositor {
@@ -44,8 +46,9 @@ impl HybridCompositor {
             rows,
             front: vec![Cell::default(); len],
             back: vec![Cell::default(); len],
-            out: Vec::with_capacity(len * 24),
+            out: Vec::with_capacity(len * 20),
             force_full: true,
+            clear_screen: true,
         }
     }
 
@@ -56,16 +59,26 @@ impl HybridCompositor {
         self.cols = cols;
         self.rows = rows;
         let len = cols * rows;
+        self.front.clear();
         self.front.resize(len, Cell::default());
+        self.back.clear();
         self.back.resize(len, Cell::default());
         self.force_full = true;
+        self.clear_screen = true;
     }
 
     pub fn invalidate(&mut self) {
         self.force_full = true;
     }
 
-    /// Graphics & Video layer: converts RGBA pixels (cols*2 x rows*4) into 2x4 Octant TrueColor cells.
+    pub fn invalidate_full_clear(&mut self) {
+        self.force_full = true;
+        self.clear_screen = true;
+    }
+
+    /// Graphics & Video layer:
+    /// - Fast path for solid-color backgrounds: emits native terminal space + bg color (no octant work).
+    /// - Detailed pixels/images/edges: converts 2x4 RGBA pixels into Octant TrueColor cells.
     pub fn draw_rgba_octant(&mut self, rgba: &[u8], width: usize, height: usize, row_offset: usize) {
         let cols = (width / 2).min(self.cols);
         let avail_rows = self.rows.saturating_sub(row_offset);
@@ -75,47 +88,76 @@ impl HybridCompositor {
             let dst_row = row + row_offset;
             for col in 0..cols {
                 let mut block = [[0u8; 3]; 8];
+                let mut min_r = 255u8;
+                let mut max_r = 0u8;
+                let mut min_g = 255u8;
+                let mut max_g = 0u8;
+                let mut min_b = 255u8;
+                let mut max_b = 0u8;
+
                 for dy in 0..4 {
                     for dx in 0..2 {
                         let px = col * 2 + dx;
                         let py = row * 4 + dy;
                         let idx = (py * width + px) * 4;
                         if idx + 2 < rgba.len() {
-                            block[dy * 2 + dx] = [rgba[idx], rgba[idx + 1], rgba[idx + 2]];
+                            let r = rgba[idx];
+                            let g = rgba[idx + 1];
+                            let b = rgba[idx + 2];
+                            block[dy * 2 + dx] = [r, g, b];
+                            if r < min_r { min_r = r; }
+                            if r > max_r { max_r = r; }
+                            if g < min_g { min_g = g; }
+                            if g > max_g { max_g = g; }
+                            if b < min_b { min_b = b; }
+                            if b > max_b { max_b = b; }
                         }
                     }
                 }
-                let (mask, fg, bg) = render::cluster_octant_fast(&block);
-                let ch = char::from_u32(render::mask_to_octant(mask)).unwrap_or(' ');
-                self.back[dst_row * self.cols + col] = Cell { ch, fg, bg };
+
+                // Solid-color background fast path: skip octant clustering and render native terminal bg
+                if (max_r - min_r) <= 3 && (max_g - min_g) <= 3 && (max_b - min_b) <= 3 {
+                    let bg = (block[0][0], block[0][1], block[0][2]);
+                    self.back[dst_row * self.cols + col] = Cell {
+                        ch: ' ',
+                        fg: bg,
+                        bg,
+                    };
+                } else {
+                    let (mask, fg, bg) = render::cluster_octant_fast(&block);
+                    let ch = char::from_u32(render::mask_to_octant(mask)).unwrap_or(' ');
+                    self.back[dst_row * self.cols + col] = Cell { ch, fg, bg };
+                }
             }
         }
     }
 
-    /// Real-Text layer: places crisp UTF-8 characters onto terminal cells while preserving page background.
+    /// Real-Text layer: places crisp UTF-8 characters strictly clipped inside each element's CSS box.
     pub fn overlay_text(&mut self, spans: &[TextSpan]) {
         for span in spans {
-            if span.row >= self.rows {
+            if span.row >= self.rows || span.col >= self.cols {
                 continue;
             }
+            let has_rtl = span.text.chars().any(crate::bidi::is_rtl_char);
+            let limit = (span.col + span.max_cols).min(self.cols);
             let mut c = span.col;
             for ch in span.text.chars() {
-                if c >= self.cols || ch == '\n' || ch == '\r' {
+                if c >= limit || ch == '\n' || ch == '\r' {
                     break;
                 }
                 let idx = span.row * self.cols + c;
                 let bg = span.bg.unwrap_or(self.back[idx].bg);
-                self.back[idx] = Cell {
-                    ch,
-                    fg: span.fg,
-                    bg,
-                };
+                let mut fg = span.fg;
+                // Prevents Termux Canvas.drawText from re-applying Android BiDi on shaped RTL runs
+                if has_rtl && (c & 1) == 1 {
+                    fg.2 ^= 1;
+                }
+                self.back[idx] = Cell { ch, fg, bg };
                 c += 1;
             }
         }
     }
 
-    /// Draws a clean top or bottom status bar using real terminal text.
     pub fn draw_bar(&mut self, row: usize, text: &str, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
         if row >= self.rows {
             return;
@@ -133,9 +175,14 @@ impl HybridCompositor {
         }
     }
 
-    /// Differential ANSI TrueColor flush — fast and flicker-free for live video and scrolling.
+    /// Differential ANSI TrueColor flush — skips fg escapes for solid background spaces.
     pub fn flush(&mut self) -> io::Result<()> {
         self.out.clear();
+        if self.clear_screen {
+            self.out.extend_from_slice(b"\x1b[0m\x1b[2J");
+            self.clear_screen = false;
+        }
+
         let mut last_fg: Option<(u8, u8, u8)> = None;
         let mut last_bg: Option<(u8, u8, u8)> = None;
         let mut cursor: Option<(usize, usize)> = None;
@@ -150,7 +197,7 @@ impl HybridCompositor {
                 if cursor != Some((col, row)) {
                     let _ = write!(self.out, "\x1b[{};{}H", row + 1, col + 1);
                 }
-                if last_fg != Some(cell.fg) {
+                if cell.ch != ' ' && last_fg != Some(cell.fg) {
                     let _ = write!(
                         self.out,
                         "\x1b[38;2;{};{};{}m",

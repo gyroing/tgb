@@ -1,12 +1,16 @@
 use std::io::{self, Write};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TermEvent {
     Quit,
-    ToggleTextOverlay,
-    ForceRedraw,
+    ToggleLang,      // Ctrl+Space (0x00)
+    OpenUrlBar,      // Ctrl+L (0x0C)
+    Escape,          // Esc (0x1B)
+    Enter,           // CR / LF
+    Backspace,       // 0x7F / 0x08
     Scroll(i32),
     Click(usize, usize),
+    Char(char),      // Any UTF-8 character (ASCII or native Persian/Unicode)
 }
 
 pub struct TermGuard {
@@ -26,7 +30,8 @@ impl TermGuard {
                 false
             }
         };
-        let _ = io::stdout().write_all(b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h");
+        // \x1b[8l disables implicit BiDi in PC terminals (VTE/Konsole/Mintty); safe no-op elsewhere.
+        let _ = io::stdout().write_all(b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[8l");
         let _ = io::stdout().flush();
         Self { saved, active }
     }
@@ -34,7 +39,7 @@ impl TermGuard {
 
 impl Drop for TermGuard {
     fn drop(&mut self) {
-        let _ = io::stdout().write_all(b"\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
+        let _ = io::stdout().write_all(b"\x1b[8h\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
         let _ = io::stdout().flush();
         if self.active {
             unsafe {
@@ -70,24 +75,39 @@ pub fn poll_event() -> Option<TermEvent> {
         return None;
     }
 
-    let mut buf = [0u8; 32];
+    let mut buf = [0u8; 64];
     let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr() as *mut _, buf.len()) };
     if n <= 0 {
         return None;
     }
     let s = &buf[..n as usize];
 
+    // Control keys & escape sequences
     match s {
-        [3] | [b'q'] | [b'Q'] => Some(TermEvent::Quit),
-        [b't'] | [b'T'] => Some(TermEvent::ToggleTextOverlay),
-        [b'r'] | [b'R'] | [12] => Some(TermEvent::ForceRedraw),
-        b"\x1b[A" | [b'k'] => Some(TermEvent::Scroll(-40)),
-        b"\x1b[B" | [b'j'] => Some(TermEvent::Scroll(40)),
-        b"\x1b[5~" => Some(TermEvent::Scroll(-240)),
-        b"\x1b[6~" => Some(TermEvent::Scroll(240)),
-        _ if s.starts_with(b"\x1b[<") => parse_sgr_mouse(&s[3..]),
-        _ => None,
+        [0] => return Some(TermEvent::ToggleLang), // Ctrl+Space
+        [3] | [17] => return Some(TermEvent::Quit), // Ctrl+C or Ctrl+Q
+        [12] => return Some(TermEvent::OpenUrlBar), // Ctrl+L
+        [27] => return Some(TermEvent::Escape),
+        [13] | [10] => return Some(TermEvent::Enter),
+        [127] | [8] => return Some(TermEvent::Backspace),
+        b"\x1b[A" => return Some(TermEvent::Scroll(-48)),
+        b"\x1b[B" => return Some(TermEvent::Scroll(48)),
+        b"\x1b[5~" => return Some(TermEvent::Scroll(-240)),
+        b"\x1b[6~" => return Some(TermEvent::Scroll(240)),
+        _ if s.starts_with(b"\x1b[<") => return parse_sgr_mouse(&s[3..]),
+        _ if s[0] == 27 => return None,
+        _ => {}
     }
+
+    // UTF-8 character (works for both ASCII on PC and native Persian/Unicode on Android & Linux)
+    if let Ok(text) = std::str::from_utf8(s) {
+        if let Some(ch) = text.chars().next() {
+            if !ch.is_control() {
+                return Some(TermEvent::Char(ch));
+            }
+        }
+    }
+    None
 }
 
 fn parse_sgr_mouse(seq: &[u8]) -> Option<TermEvent> {

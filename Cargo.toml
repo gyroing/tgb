@@ -12,6 +12,5 @@ dpi = "0.1"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 1
+lto = false
 strip = true
