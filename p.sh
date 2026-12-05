@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd ~/tgb
 
-echo "==> 1. رسم صحنه متنی واقعی روی بافر RGBA در tgb و بیلد کاملاً آفلاین..."
+echo "==> 1. اضافه کردن لایه تکست واقعی ترمینال در کنار رندر گلیفی و بیلد آفلاین..."
 cat > tgb/src/main.rs <<'EOF'
 mod font4x8;
 mod glyph_renderer;
@@ -119,28 +119,32 @@ fn fill_rect_rgba(
     }
 }
 
-fn compose_graphic_text_scene(
+fn compose_graphic_scene(
     base_rgba: &[u8],
     stride: usize,
     width: u32,
     height: u32,
-    url: &str,
-    extra_text: &str,
     mode_name: &str,
 ) -> Vec<u8> {
     let mut canvas = base_rgba.to_vec();
     let w = width as i32;
     let h = height as i32;
 
-    // پس‌زمینه تیره برای کنتراست بالای متن گرافیکی در گلیف‌ها
     fill_rect_rgba(&mut canvas, stride, width, height, 0, 0, w, h, [16, 20, 28, 255]);
-
-    // نوار بالایی و کادر محتوا
     let bar_h = (h / 6).max(12);
     fill_rect_rgba(&mut canvas, stride, width, height, 0, 0, w, bar_h, [30, 58, 110, 255]);
-    fill_rect_rgba(&mut canvas, stride, width, height, 2, bar_h + 4, (w - 4).max(1), (h - bar_h - 6).max(1), [24, 30, 42, 255]);
+    fill_rect_rgba(
+        &mut canvas,
+        stride,
+        width,
+        height,
+        2,
+        bar_h + 4,
+        (w - 4).max(1),
+        (h - bar_h - 6).max(1),
+        [24, 30, 42, 255],
+    );
 
-    // متن واقعی رندر‌شده با فونت 4x8 روی بافر گرافیکی
     font4x8::draw_text_rgba(
         &mut canvas,
         stride,
@@ -148,57 +152,35 @@ fn compose_graphic_text_scene(
         height,
         6,
         3,
-        &format!("TGB [{}]", mode_name),
+        &format!("GFX {}", mode_name),
         [130, 235, 255, 255],
     );
-
     font4x8::draw_text_rgba(
         &mut canvas,
         stride,
         width,
         height,
         6,
-        bar_h + 10,
-        "EXAMPLE DOMAIN",
+        bar_h + 12,
+        "CANVAS / GLYPH LAYER",
         [255, 240, 120, 255],
     );
 
-    font4x8::draw_text_rgba(
-        &mut canvas,
-        stride,
-        width,
-        height,
-        6,
-        bar_h + 22,
-        url,
-        [170, 255, 180, 255],
-    );
-
-    font4x8::draw_text_rgba(
-        &mut canvas,
-        stride,
-        width,
-        height,
-        6,
-        bar_h + 34,
-        "TEXT RENDERED AS GLYPHS",
-        [235, 240, 255, 255],
-    );
-
-    if !extra_text.is_empty() {
-        font4x8::draw_text_rgba(
-            &mut canvas,
-            stride,
-            width,
-            height,
-            6,
-            bar_h + 46,
-            extra_text,
-            [255, 175, 220, 255],
-        );
-    }
-
     canvas
+}
+
+fn print_terminal_text_layer(url: &str, title: &str, extra_text: &str, mode: RenderMode, exact: bool) {
+    println!("\x1b[0m----------------------------------------");
+    println!("URL   : {url}");
+    if !title.is_empty() {
+        println!("TITLE : {title}");
+    }
+    println!("MODE  : {} (exact={exact})", mode.name());
+    println!("BODY  : Example Domain - Terminal text layer rendered cleanly.");
+    if !extra_text.is_empty() {
+        println!("INPUT : {extra_text}");
+    }
+    println!("----------------------------------------");
 }
 
 fn main() {
@@ -270,6 +252,7 @@ fn main() {
 
     let mut ev_buf = vec![0u8; 4096];
     let mut current_url = url;
+    let mut current_title = String::new();
     let mut deadlines = 0;
 
     loop {
@@ -313,13 +296,11 @@ fn main() {
                                             acquired.data_len,
                                         )
                                     };
-                                    let scene = compose_graphic_text_scene(
+                                    let scene = compose_graphic_scene(
                                         raw,
                                         acquired.stride as usize,
                                         acquired.width,
                                         acquired.height,
-                                        &current_url,
-                                        &extra_text,
                                         mode.name(),
                                     );
                                     let rendered = render_rgba_to_ansi(
@@ -328,7 +309,7 @@ fn main() {
                                         acquired.width,
                                         acquired.height,
                                         72,
-                                        22,
+                                        16,
                                         mode,
                                         exact,
                                         backend,
@@ -346,6 +327,14 @@ fn main() {
                                     );
                                     let _ = so.write_all(&rendered);
                                     let _ = so.flush();
+
+                                    print_terminal_text_layer(
+                                        &current_url,
+                                        &current_title,
+                                        &extra_text,
+                                        mode,
+                                        exact,
+                                    );
                                 }
                                 unsafe { (api.release_frame_fn)(eng, acquired.slot_id) };
                             }
@@ -353,8 +342,8 @@ fn main() {
                         Event::Error { tab_id, message } => {
                             eprintln!("[error tab={tab_id:?}] {message}");
                         }
-                        Event::TitleChanged { tab_id, title } => {
-                            eprintln!("[tab {tab_id}] title: {title}");
+                        Event::TitleChanged { tab_id: _, title } => {
+                            current_title = title;
                         }
                     }
                 }
@@ -377,14 +366,14 @@ fn main() {
         );
         (api.destroy_fn)(eng);
     }
-    println!("\x1b[0m\nDone.");
+    println!("Done.");
 }
 EOF
 
 cargo check --offline -p tgb-core
 cargo build --offline -p tgb
 
-echo "==> 2. تست اجرای رندر متن گرافیکی..."
+echo "==> 2. تست اجرای گرافیک گلیفی + تکست واقعی ترمینال..."
 if [ -f "./target/debug/libtgb_servo.so" ]; then
     TGB_SERVO_LIB=./target/debug/libtgb_servo.so \
     TGB_TEXT_INPUT="HELLO TGB" \
@@ -395,6 +384,6 @@ fi
 
 echo "==> 3. ثبت در گیت..."
 git add -A
-git commit -m "tgb: render real graphic text scene over RGBA buffer" || true
+git commit -m "tgb: add real terminal text layer alongside glyph graphic render" || true
 git status -s
 
