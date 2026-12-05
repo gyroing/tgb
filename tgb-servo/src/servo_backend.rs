@@ -37,6 +37,7 @@ impl ServoEngineWrapper {
     pub fn resize(&mut self, width: u32, height: u32) {
         self.width = width.max(1);
         self.height = height.max(1);
+        self.servo.spin();
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
 
@@ -44,16 +45,19 @@ impl ServoEngineWrapper {
         self.url = url.to_string();
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
+        self.servo.spin();
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
 
     pub fn scroll(&mut self, dx: f32, dy: f32) {
         self.scroll_x += dx;
         self.scroll_y += dy;
+        self.servo.spin();
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
 
     pub fn text_input(&mut self, _text: &str) {
+        self.servo.spin();
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
 
@@ -63,6 +67,7 @@ impl ServoEngineWrapper {
         height: u32,
         rgba_out: &mut [u8],
     ) -> Result<bool, String> {
+        self.servo.spin();
         let w = width.max(1);
         let h = height.max(1);
         let stride = (w as usize).saturating_mul(4);
