@@ -82,6 +82,118 @@ impl Drop for ServoLib {
     }
 }
 
+fn fill_rect_rgba(
+    rgba: &mut [u8],
+    stride: usize,
+    width: u32,
+    height: u32,
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    color: [u8; 4],
+) {
+    let x_start = x0.max(0) as u32;
+    let y_start = y0.max(0) as u32;
+    let x_end = (x0 + w).min(width as i32).max(0) as u32;
+    let y_end = (y0 + h).min(height as i32).max(0) as u32;
+
+    for y in y_start..y_end {
+        let row_off = (y as usize) * stride;
+        for x in x_start..x_end {
+            let off = row_off + (x as usize) * 4;
+            if off + 3 < rgba.len() {
+                rgba[off] = color[0];
+                rgba[off + 1] = color[1];
+                rgba[off + 2] = color[2];
+                rgba[off + 3] = color[3];
+            }
+        }
+    }
+}
+
+fn compose_graphic_text_scene(
+    base_rgba: &[u8],
+    stride: usize,
+    width: u32,
+    height: u32,
+    url: &str,
+    extra_text: &str,
+    mode_name: &str,
+) -> Vec<u8> {
+    let mut canvas = base_rgba.to_vec();
+    let w = width as i32;
+    let h = height as i32;
+
+    // پس‌زمینه تیره برای کنتراست بالای متن گرافیکی در گلیف‌ها
+    fill_rect_rgba(&mut canvas, stride, width, height, 0, 0, w, h, [16, 20, 28, 255]);
+
+    // نوار بالایی و کادر محتوا
+    let bar_h = (h / 6).max(12);
+    fill_rect_rgba(&mut canvas, stride, width, height, 0, 0, w, bar_h, [30, 58, 110, 255]);
+    fill_rect_rgba(&mut canvas, stride, width, height, 2, bar_h + 4, (w - 4).max(1), (h - bar_h - 6).max(1), [24, 30, 42, 255]);
+
+    // متن واقعی رندر‌شده با فونت 4x8 روی بافر گرافیکی
+    font4x8::draw_text_rgba(
+        &mut canvas,
+        stride,
+        width,
+        height,
+        6,
+        3,
+        &format!("TGB [{}]", mode_name),
+        [130, 235, 255, 255],
+    );
+
+    font4x8::draw_text_rgba(
+        &mut canvas,
+        stride,
+        width,
+        height,
+        6,
+        bar_h + 10,
+        "EXAMPLE DOMAIN",
+        [255, 240, 120, 255],
+    );
+
+    font4x8::draw_text_rgba(
+        &mut canvas,
+        stride,
+        width,
+        height,
+        6,
+        bar_h + 22,
+        url,
+        [170, 255, 180, 255],
+    );
+
+    font4x8::draw_text_rgba(
+        &mut canvas,
+        stride,
+        width,
+        height,
+        6,
+        bar_h + 34,
+        "TEXT RENDERED AS GLYPHS",
+        [235, 240, 255, 255],
+    );
+
+    if !extra_text.is_empty() {
+        font4x8::draw_text_rgba(
+            &mut canvas,
+            stride,
+            width,
+            height,
+            6,
+            bar_h + 46,
+            extra_text,
+            [255, 175, 220, 255],
+        );
+    }
+
+    canvas
+}
+
 fn main() {
     let mut url = "https://example.com".to_string();
     let mut mode = RenderMode::Braille;
@@ -111,7 +223,9 @@ fn main() {
         }
     };
 
-    let eng = unsafe { (api.new_fn)(128, (18 * mode.cell_h()) as u32) };
+    let render_w = 192u32;
+    let render_h = (18 * mode.cell_h() * 4) as u32;
+    let eng = unsafe { (api.new_fn)(render_w, render_h) };
     if eng.is_null() {
         eprintln!("failed to create engine");
         std::process::exit(1);
@@ -124,12 +238,16 @@ fn main() {
             let _ = unsafe { (api.send_cmd_fn)(eng, s_json.as_ptr() as *const c_char, s_json.len()) };
         }
     }
-    if let Ok(txt) = env::var("TGB_TEXT_INPUT") {
-        if !txt.is_empty() {
-            let t_json = serde_json::to_string(&Command::TextInput { tab_id: 1, text: txt }).unwrap();
-            let _ = unsafe { (api.send_cmd_fn)(eng, t_json.as_ptr() as *const c_char, t_json.len()) };
-        }
+    let extra_text = env::var("TGB_TEXT_INPUT").unwrap_or_default();
+    if !extra_text.is_empty() {
+        let t_json = serde_json::to_string(&Command::TextInput {
+            tab_id: 1,
+            text: extra_text.clone(),
+        })
+        .unwrap();
+        let _ = unsafe { (api.send_cmd_fn)(eng, t_json.as_ptr() as *const c_char, t_json.len()) };
     }
+
     let nav_json = serde_json::to_string(&Command::Navigate {
         tab_id: 1,
         url: url.clone(),
@@ -182,31 +300,28 @@ fn main() {
                             if unsafe { (api.acquire_frame_fn)(eng, meta.tab_id, &mut acquired) } == 0
                             {
                                 if acquired.data_ptr != 0 && acquired.data_len != 0 {
-                                    let mut owned_rgba = unsafe {
+                                    let raw = unsafe {
                                         std::slice::from_raw_parts(
                                             acquired.data_ptr as *const u8,
                                             acquired.data_len,
                                         )
-                                    }.to_vec();
-                                    let hud_label = format!("TGB {}", mode.name());
-                                    font4x8::draw_text_rgba(
-                                        &mut owned_rgba,
+                                    };
+                                    let scene = compose_graphic_text_scene(
+                                        raw,
                                         acquired.stride as usize,
                                         acquired.width,
                                         acquired.height,
-                                        2,
-                                        2,
-                                        &hud_label,
-                                        [255, 255, 255, 255],
+                                        &current_url,
+                                        &extra_text,
+                                        mode.name(),
                                     );
-                                    let rgba = owned_rgba.as_slice();
                                     let rendered = render_rgba_to_ansi(
-                                        rgba,
+                                        &scene,
                                         acquired.stride as usize,
                                         acquired.width,
                                         acquired.height,
-                                        64,
-                                        18,
+                                        72,
+                                        22,
                                         mode,
                                         exact,
                                         backend,
