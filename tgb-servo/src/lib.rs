@@ -56,45 +56,33 @@ impl DoubleBuffer {
         }
     }
 
-    fn fill_back_and_ready<F>(&mut self, tab_id: TabId, fill: F) -> Result<FrameMeta, String>
-    where
-        F: FnOnce(u32, u32, &mut [u8]) -> Result<(), String>,
-    {
+    fn publish_stub_pattern(&mut self, tab_id: TabId, tick: u8) -> FrameMeta {
         let idx = self.pick_back_slot() as usize;
         let w = self.width;
         let h = self.height;
-        fill(w, h, &mut self.slots[idx][..])?;
+        let stride = (w as usize).saturating_mul(4);
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y as usize) * stride + (x as usize) * 4;
+                if off + 3 < self.slots[idx].len() {
+                    self.slots[idx][off] = ((x & 0xff) as u8).wrapping_add(tick);
+                    self.slots[idx][off + 1] = ((y & 0xff) as u8).wrapping_add(tick.wrapping_mul(2));
+                    self.slots[idx][off + 2] = 128u8.wrapping_add(tick);
+                    self.slots[idx][off + 3] = 255;
+                }
+            }
+        }
         self.ready_slot = Some(idx as SlotId);
-        let stride = w.saturating_mul(4);
-        Ok(FrameMeta {
+        FrameMeta {
             tab_id,
             slot_id: idx as SlotId,
             _pad: [0; 3],
             width: w,
             height: h,
-            stride,
+            stride: w.saturating_mul(4),
             data_ptr: self.slots[idx].as_ptr() as usize,
             data_len: self.slots[idx].len(),
-        })
-    }
-
-    fn publish_stub_pattern(&mut self, tab_id: TabId, tick: u8) -> FrameMeta {
-        self.fill_back_and_ready(tab_id, |w, h, dst| {
-            let stride = (w as usize).saturating_mul(4);
-            for y in 0..h {
-                for x in 0..w {
-                    let off = (y as usize) * stride + (x as usize) * 4;
-                    if off + 3 < dst.len() {
-                        dst[off] = ((x & 0xff) as u8).wrapping_add(tick);
-                        dst[off + 1] = ((y & 0xff) as u8).wrapping_add(tick.wrapping_mul(2));
-                        dst[off + 2] = 128u8.wrapping_add(tick);
-                        dst[off + 3] = 255;
-                    }
-                }
-            }
-            Ok(())
-        })
-        .unwrap()
+        }
     }
 
     fn acquire_ready(&mut self, tab_id: TabId) -> Option<FrameMeta> {
@@ -169,23 +157,35 @@ impl Drop for TgbEngine {
     }
 }
 
-fn emit_frame(
+fn emit_frame_for_tab(
     state: &Arc<Mutex<SharedState>>,
     efd: c_int,
     tab_id: TabId,
     #[cfg(feature = "real-servo")] engine: &mut servo_backend::ServoEngineWrapper,
 ) {
     #[cfg(feature = "real-servo")]
-    let ok = {
+    let signaled = {
         let mut s = state.lock().unwrap();
-        match s
-            .buf
-            .fill_back_and_ready(tab_id, |w, h, dst| engine.render_frame(w, h, dst))
-        {
-            Ok(meta) => {
+        let w = s.buf.width;
+        let h = s.buf.height;
+        let back_idx = s.buf.pick_back_slot() as usize;
+        match engine.render_frame(w, h, &mut s.buf.slots[back_idx][..]) {
+            Ok(true) => {
+                s.buf.ready_slot = Some(back_idx as SlotId);
+                let meta = FrameMeta {
+                    tab_id,
+                    slot_id: back_idx as SlotId,
+                    _pad: [0; 3],
+                    width: w,
+                    height: h,
+                    stride: w.saturating_mul(4),
+                    data_ptr: s.buf.slots[back_idx].as_ptr() as usize,
+                    data_len: s.buf.slots[back_idx].len(),
+                };
                 s.events.push_back(Event::FrameReady(meta));
                 true
             }
+            Ok(false) => false,
             Err(msg) => {
                 s.events.push_back(Event::Error {
                     tab_id: Some(tab_id),
@@ -197,7 +197,7 @@ fn emit_frame(
     };
 
     #[cfg(not(feature = "real-servo"))]
-    let ok = {
+    let signaled = {
         let mut s = state.lock().unwrap();
         s.tick = s.tick.wrapping_add(16);
         let t = s.tick;
@@ -206,7 +206,7 @@ fn emit_frame(
         true
     };
 
-    if ok {
+    if signaled {
         let val: u64 = 1;
         unsafe {
             let _ = libc::write(
@@ -240,7 +240,7 @@ pub extern "C" fn tgb_engine_new(width: u32, height: u32) -> *mut TgbEngine {
 
     let worker = thread::spawn(move || {
         #[cfg(feature = "real-servo")]
-        let mut engine = match servo_backend::ServoEngineWrapper::new(w_init, h_init) {
+        let mut servo_eng = match servo_backend::ServoEngineWrapper::new(w_init, h_init) {
             Ok(e) => e,
             Err(err) => {
                 if let Ok(mut s) = st_c.lock() {
@@ -257,54 +257,60 @@ pub extern "C" fn tgb_engine_new(width: u32, height: u32) -> *mut TgbEngine {
             let next_cmd = st_c.lock().ok().and_then(|mut s| s.cmds.pop_front());
             match next_cmd {
                 Some(Command::Navigate { tab_id, url }) => {
+                    let norm_url = servo_backend::normalize_target(&url);
                     #[cfg(feature = "real-servo")]
-                    engine.navigate(&url);
+                    servo_eng.navigate(&norm_url);
 
                     if let Ok(mut s) = st_c.lock() {
-                        s.events.push_back(Event::UrlChanged { tab_id, url });
+                        s.events.push_back(Event::UrlChanged {
+                            tab_id,
+                            url: norm_url,
+                        });
                     }
-                    emit_frame(
+                    emit_frame_for_tab(
                         &st_c,
                         efd,
                         tab_id,
                         #[cfg(feature = "real-servo")]
-                        &mut engine,
+                        &mut servo_eng,
                     );
                 }
                 Some(Command::Resize { tab_id, width, height }) => {
                     let nw = width.max(1);
                     let nh = height.max(1);
                     #[cfg(feature = "real-servo")]
-                    engine.resize(nw, nh);
+                    servo_eng.resize(nw, nh);
                     if let Ok(mut s) = st_c.lock() {
                         s.buf.resize(nw, nh);
                     }
-                    emit_frame(
+                    emit_frame_for_tab(
                         &st_c,
                         efd,
                         tab_id,
                         #[cfg(feature = "real-servo")]
-                        &mut engine,
+                        &mut servo_eng,
                     );
                 }
                 Some(Command::Scroll { tab_id, dx, dy }) => {
                     #[cfg(feature = "real-servo")]
-                    engine.scroll(dx, dy);
+                    servo_eng.scroll(dx, dy);
                     let _ = (dx, dy);
-                    emit_frame(
+                    emit_frame_for_tab(
                         &st_c,
                         efd,
                         tab_id,
                         #[cfg(feature = "real-servo")]
-                        &mut engine,
+                        &mut servo_eng,
                     );
                 }
                 Some(Command::TextInput { tab_id, text }) => {
                     #[cfg(feature = "real-servo")]
-                    engine.text_input(&text);
+                    servo_eng.text_input(&text);
                     let _ = (tab_id, text);
                 }
                 Some(Command::Shutdown) => {
+                    #[cfg(feature = "real-servo")]
+                    servo_eng.shutdown();
                     run_c.store(false, Ordering::SeqCst);
                     break;
                 }
@@ -315,12 +321,13 @@ pub extern "C" fn tgb_engine_new(width: u32, height: u32) -> *mut TgbEngine {
         }
     });
 
-    Box::into_raw(Box::new(TgbEngine {
+    let engine = Box::new(TgbEngine {
         efd,
         running,
         state,
         worker: Some(worker),
-    }))
+    });
+    Box::into_raw(engine)
 }
 
 #[no_mangle]
