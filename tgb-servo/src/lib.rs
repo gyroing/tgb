@@ -272,8 +272,12 @@ pub extern "C" fn tgb_engine_new(width: u32, height: u32) -> *mut TgbEngine {
                     );
                 }
                 Some(Command::Resize { tab_id, width, height }) => {
+                    let nw = width.max(1);
+                    let nh = height.max(1);
+                    #[cfg(feature = "real-servo")]
+                    bridge.resize(nw, nh);
                     if let Ok(mut s) = st_c.lock() {
-                        s.buf.resize(width.max(1), height.max(1));
+                        s.buf.resize(nw, nh);
                     }
                     emit_frame_for_tab(
                         &st_c,
