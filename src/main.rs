@@ -1,3 +1,4 @@
+mod bidi;
 mod compositor;
 mod input;
 mod render;

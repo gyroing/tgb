@@ -1,3 +1,4 @@
+use crate::bidi;
 use crate::compositor::TextSpan;
 
 pub struct TextOverlay {
@@ -18,39 +19,67 @@ impl TextOverlay {
         self.enabled
     }
 
+    /// Protocol per line: `col|row|width_cols|align|dir|r,g,b|text`
     pub fn load_from_wire(&mut self, payload: &str, row_offset: usize) {
         self.spans.clear();
         for line in payload.lines() {
-            let mut parts = line.splitn(4, '|');
-            let (Some(c), Some(r), Some(rgb), Some(text)) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
+            let mut parts = line.splitn(7, '|');
+            let (Some(c), Some(r), Some(w), Some(align), Some(dir), Some(rgb), Some(raw_text)) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) else {
+                continue;
+            };
+            let (Ok(mut col), Ok(row), Ok(width_cols)) =
+                (c.parse::<usize>(), r.parse::<usize>(), w.parse::<usize>())
             else {
                 continue;
             };
-            let (Ok(col), Ok(row)) = (c.parse::<usize>(), r.parse::<usize>()) else {
+            let trimmed = raw_text.trim();
+            if trimmed.is_empty() {
                 continue;
-            };
+            }
+
             let mut ch_rgb = rgb.split(',');
             let fg = (
-                ch_rgb.next().and_then(|v| v.parse().ok()).unwrap_or(230),
-                ch_rgb.next().and_then(|v| v.parse().ok()).unwrap_or(230),
-                ch_rgb.next().and_then(|v| v.parse().ok()).unwrap_or(230),
+                ch_rgb.next().and_then(|v| v.parse().ok()).unwrap_or(235),
+                ch_rgb.next().and_then(|v| v.parse().ok()).unwrap_or(235),
+                ch_rgb.next().and_then(|v| v.parse().ok()).unwrap_or(235),
             );
-            if !text.trim().is_empty() {
-                self.spans.push(TextSpan {
-                    col,
-                    row: row + row_offset,
-                    text: text.to_string(),
-                    fg,
-                    bg: None,
-                });
+
+            let first_rtl = trimmed
+                .chars()
+                .find(|ch| bidi::is_rtl_char(*ch) || ch.is_ascii_alphabetic())
+                .map(bidi::is_rtl_char)
+                .unwrap_or(false);
+            let base_rtl = dir == "R" || first_rtl;
+
+            let visual = bidi::to_visual_terminal(trimmed, base_rtl);
+            let vis_len = visual.chars().count();
+
+            if align == "C" && width_cols > vis_len {
+                col += (width_cols - vis_len) / 2;
+            } else if (align == "R" || base_rtl) && width_cols > vis_len {
+                col += width_cols - vis_len;
             }
+
+            self.spans.push(TextSpan {
+                col,
+                row: row + row_offset,
+                text: visual,
+                fg,
+                bg: None,
+            });
         }
     }
 }
 
-/// Extracts visible words with exact terminal (col, row) and original RGB color,
-/// and hides in-page pixel text when Hybrid mode is active so real UTF-8 text replaces it cleanly.
+/// Extracts visible text nodes cleanly using element bounding boxes (avoids Servo sub-range overlap).
 pub fn build_extract_js(hide_in_page: bool) -> String {
     let hide_flag = if hide_in_page { "true" } else { "false" };
     format!(
@@ -68,32 +97,29 @@ pub fn build_extract_js(hide_in_page: bool) -> String {
   const out = [];
   if (hide && document.body) {{
     const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-    const range = document.createRange();
     let node;
     while ((node = w.nextNode())) {{
-      const val = node.nodeValue || '';
-      if (!val.trim()) continue;
+      const txt = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+      if (!txt) continue;
       const parent = node.parentElement;
       if (!parent) continue;
       const tag = parent.tagName;
       if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
       const cs = getComputedStyle(parent);
       if (cs.visibility === 'hidden' || cs.display === 'none') continue;
-      const m = (cs.color || '').match(/\d+/g) || [20, 20, 20];
-      const rgb = `${{m[0]}},${{m[1]}},${{m[2]}}`;
+      const rect = parent.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) continue;
+      if (rect.bottom < 0 || rect.top > window.innerHeight) continue;
 
-      const re = /\S+/g;
-      let match;
-      while ((match = re.exec(val)) !== null) {{
-        range.setStart(node, match.index);
-        range.setEnd(node, match.index + match[0].length);
-        const rect = range.getBoundingClientRect();
-        if (rect.width < 1 || rect.height < 1) continue;
-        if (rect.bottom < 0 || rect.top > window.innerHeight) continue;
-        const col = Math.max(0, Math.floor(rect.left / 2));
-        const row = Math.max(0, Math.floor(rect.top / 4));
-        out.push(`${{col}}|${{row}}|${{rgb}}|${{match[0]}}`);
-      }}
+      const m = (cs.color || '').match(/\d+/g) || [240, 240, 240];
+      const rgb = `${{m[0]}},${{m[1]}},${{m[2]}}`;
+      const col = Math.max(0, Math.floor(rect.left / 2));
+      const row = Math.max(0, Math.floor((rect.top + Math.min(rect.height * 0.25, 8)) / 4));
+      const wcols = Math.max(1, Math.floor(rect.width / 2));
+      const ta = cs.textAlign || '';
+      const align = ta === 'center' ? 'C' : (ta === 'right' || ta === 'end' ? 'R' : 'L');
+      const dir = cs.direction === 'rtl' ? 'R' : 'L';
+      out.push(`${{col}}|${{row}}|${{wcols}}|${{align}}|${{dir}}|${{rgb}}|${{txt.replace(/\|/g, ' ')}}`);
     }}
   }}
 
