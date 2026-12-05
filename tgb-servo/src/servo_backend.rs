@@ -42,6 +42,7 @@ pub struct ServoEngineWrapper {
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub frame_seq: u32,
+    pub rendered_frames: u64,
     pub dirty: bool,
     pub servo: servo::Servo,
 }
@@ -57,6 +58,7 @@ impl ServoEngineWrapper {
             scroll_x: 0.0,
             scroll_y: 0.0,
             frame_seq: 0,
+            rendered_frames: 0,
             dirty: true,
             servo,
         })
@@ -66,16 +68,24 @@ impl ServoEngineWrapper {
         !self.url.is_empty()
     }
 
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn should_render(&self) -> bool {
+        self.dirty
+    }
+
     pub fn reset_scroll(&mut self) {
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
         self.width = width.max(1);
         self.height = height.max(1);
-        self.dirty = true;
+        self.mark_dirty();
         self.servo.spin();
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
@@ -94,13 +104,13 @@ impl ServoEngineWrapper {
     pub fn scroll(&mut self, dx: f32, dy: f32) {
         self.scroll_x += dx;
         self.scroll_y += dy;
-        self.dirty = true;
+        self.mark_dirty();
         self.servo.spin();
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
 
     pub fn text_input(&mut self, _text: &str) {
-        self.dirty = true;
+        self.mark_dirty();
         self.servo.spin();
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
@@ -153,8 +163,12 @@ impl ServoEngineWrapper {
         rgba_out: &mut [u8],
     ) -> Result<bool, String> {
         self.servo.spin();
+        if !self.should_render() {
+            return Ok(false);
+        }
         self.blit_rgba_surface(width, height, rgba_out)?;
         self.dirty = false;
+        self.rendered_frames = self.rendered_frames.saturating_add(1);
         self.frame_seq = self.frame_seq.wrapping_add(1);
         Ok(true)
     }
