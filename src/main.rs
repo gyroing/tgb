@@ -2,17 +2,41 @@ mod render;
 
 use std::io::{self, Write};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dpi::PhysicalSize;
 use euclid::{Point2D, Rect, Size2D};
 use servo::{
-    RenderingContext, ServoBuilder, SoftwareRenderingContext, WebViewBuilder, WebViewDelegate,
+    RenderingContext, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder,
+    WebViewDelegate,
 };
 use url::Url;
 
+static FRAME_READY: AtomicBool = AtomicBool::new(false);
+static QUIT: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sigint(_: libc::c_int) {
+    QUIT.store(true, Ordering::SeqCst);
+}
+
 struct TgbDelegate;
-impl WebViewDelegate for TgbDelegate {}
+impl WebViewDelegate for TgbDelegate {
+    fn notify_new_frame_ready(&self, webview: WebView) {
+        webview.paint();
+        FRAME_READY.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(target_os = "android")]
+fn disable_android_heap_tagging() {
+    extern "C" {
+        fn mallopt(param: libc::c_int, value: libc::c_int) -> libc::c_int;
+    }
+    unsafe {
+        mallopt(-204, 0);
+    }
+}
 
 fn terminal_size() -> (usize, usize) {
     unsafe {
@@ -65,6 +89,14 @@ fn blit_rgba_to_terminal(rgba: &[u8], width: usize, height: usize, out: &mut Vec
 }
 
 fn main() {
+    #[cfg(target_os = "android")]
+    disable_android_heap_tagging();
+
+    unsafe {
+        libc::signal(libc::SIGINT, on_sigint as usize);
+        libc::signal(libc::SIGTERM, on_sigint as usize);
+    }
+
     let target_url = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "https://example.com".to_string());
@@ -80,7 +112,7 @@ fn main() {
     );
 
     let servo = ServoBuilder::default().build();
-    let _webview = WebViewBuilder::new(&servo, rendering_context.clone())
+    let webview = WebViewBuilder::new(&servo, rendering_context.clone())
         .url(url)
         .delegate(Rc::new(TgbDelegate))
         .build();
@@ -94,13 +126,19 @@ fn main() {
         Size2D::new(width as i32, height as i32),
     );
 
-    loop {
+    while !QUIT.load(Ordering::SeqCst) {
         servo.spin_event_loop();
 
-        if let Some(img) = rendering_context.read_to_image(rect.into()) {
-            blit_rgba_to_terminal(img.as_raw(), width as usize, height as usize, &mut frame_out);
+        if FRAME_READY.swap(false, Ordering::SeqCst) {
+            webview.paint();
+            if let Some(img) = rendering_context.read_to_image(rect.into()) {
+                blit_rgba_to_terminal(img.as_raw(), width as usize, height as usize, &mut frame_out);
+            }
         }
 
-        std::thread::sleep(Duration::from_millis(33));
+        std::thread::sleep(Duration::from_millis(16));
     }
+
+    let _ = io::stdout().write_all(b"\x1b[0m\x1b[?25h\x1b[?1049l");
+    let _ = io::stdout().flush();
 }
