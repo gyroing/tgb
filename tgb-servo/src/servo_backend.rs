@@ -64,6 +64,10 @@ impl ServoEngineWrapper {
         })
     }
 
+    pub fn current_url(&self) -> &str {
+        &self.url
+    }
+
     pub fn has_url(&self) -> bool {
         !self.url.is_empty()
     }
@@ -113,6 +117,11 @@ impl ServoEngineWrapper {
         self.mark_dirty();
         self.servo.spin();
         self.frame_seq = self.frame_seq.wrapping_add(1);
+    }
+
+    pub fn shutdown(&mut self) {
+        self.servo.spin();
+        self.dirty = false;
     }
 
     fn blit_rgba_surface(
