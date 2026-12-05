@@ -42,16 +42,21 @@ jobs:
 
       - name: Build inside Termux ARM64 container
         run: |
+          mkdir -p out
+          chmod 777 out
           docker run --rm -v "$PWD:/work" -w /work \
             termux/termux-docker:aarch64 \
-            /data/data/com.termux/files/usr/bin/bash -lc '
+            /data/data/com.termux/files/usr/bin/bash -elc '
               pkg update -y
-              pkg install -y rust clang pkg-config libxkbcommon wayland
-              CARGO_PROFILE_RELEASE_LTO=thin cargo build --release
+              pkg install -y x11-repo
+              pkg update -y
+              pkg install -y rust clang pkg-config libxkbcommon libwayland
+              CARGO_TARGET_DIR=/tmp/target CARGO_PROFILE_RELEASE_LTO=thin cargo build --release
+              cp /tmp/target/release/wlrun /work/out/wlrun
             '
 
       - name: Package Termux binary
-        run: tar -czf tgb-termux-aarch64.tar.gz -C target/release wlrun
+        run: tar -czf tgb-termux-aarch64.tar.gz -C out wlrun
 
       - uses: actions/upload-artifact@v4
         with:
