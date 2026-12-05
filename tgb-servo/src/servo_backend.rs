@@ -1,3 +1,5 @@
+use std::path::Path;
+
 #[cfg(feature = "real-servo")]
 pub fn backend_name() -> &'static str {
     "servo-0.9.0-34fde678"
@@ -6,6 +8,30 @@ pub fn backend_name() -> &'static str {
 #[cfg(not(feature = "real-servo"))]
 pub fn backend_name() -> &'static str {
     "stub-rgba"
+}
+
+pub fn normalize_target(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains("://") {
+        return trimmed.to_string();
+    }
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        std::env::var("HOME")
+            .map(|h| format!("{}/{}", h.trim_end_matches('/'), rest))
+            .unwrap_or_else(|_| trimmed.to_string())
+    } else {
+        trimmed.to_string()
+    };
+    if Path::new(&expanded).is_absolute() {
+        format!("file://{}", expanded)
+    } else if let Ok(abs) = std::env::current_dir().map(|d| d.join(&expanded)) {
+        format!("file://{}", abs.display())
+    } else {
+        format!("file://{}", expanded)
+    }
 }
 
 #[cfg(feature = "real-servo")]
@@ -36,6 +62,16 @@ impl ServoEngineWrapper {
         })
     }
 
+    pub fn has_url(&self) -> bool {
+        !self.url.is_empty()
+    }
+
+    pub fn reset_scroll(&mut self) {
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
+        self.dirty = true;
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         self.width = width.max(1);
         self.height = height.max(1);
@@ -45,12 +81,14 @@ impl ServoEngineWrapper {
     }
 
     pub fn navigate(&mut self, url: &str) {
-        self.url = url.to_string();
-        self.scroll_x = 0.0;
-        self.scroll_y = 0.0;
-        self.dirty = true;
+        self.url = normalize_target(url);
+        self.reset_scroll();
         self.servo.spin();
         self.frame_seq = self.frame_seq.wrapping_add(1);
+    }
+
+    pub fn load_file(&mut self, path: &str) {
+        self.navigate(path);
     }
 
     pub fn scroll(&mut self, dx: f32, dy: f32) {
