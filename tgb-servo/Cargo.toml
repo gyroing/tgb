@@ -1,0 +1,18 @@
+[package]
+name = "tgb-servo"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "tgb_servo"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+real-servo = ["dep:servo"]
+
+[dependencies]
+tgb-core = { path = "../tgb-core" }
+libc = "0.2"
+serde_json = "1"
+servo = { version = "0.9.0", git = "https://github.com/servo/servo", rev = "34fde678", optional = true }
