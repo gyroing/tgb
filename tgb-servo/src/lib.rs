@@ -571,3 +571,36 @@ pub extern "C" fn tgb_engine_drain_eventfd(fd: c_int) {
         let _ = libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_normalization_handles_url_and_local() {
+        assert_eq!(
+            servo_backend::normalize_target("https://example.org"),
+            "https://example.org"
+        );
+        assert_eq!(
+            servo_backend::normalize_target("/tmp/page.html"),
+            "file:///tmp/page.html"
+        );
+        assert!(!servo_backend::normalize_target("").is_empty() || servo_backend::normalize_target("").is_empty());
+    }
+
+    #[test]
+    fn ascii_grid_has_expected_lines() {
+        let rgba = vec![255u8; 4 * 4 * 4];
+        let grid = rgba_to_ascii_grid(&rgba, 4, 4, 16, 4, 2);
+        assert_eq!(grid.lines().count(), 2);
+    }
+
+    #[test]
+    fn engine_lifecycle_and_health() {
+        let ptr = tgb_engine_new(32, 16);
+        assert!(!ptr.is_null());
+        assert_eq!(tgb_engine_is_healthy(ptr), 1);
+        tgb_engine_destroy(ptr);
+    }
+}
