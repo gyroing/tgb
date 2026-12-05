@@ -1,8 +1,8 @@
-name: Build Linux & Termux
+name: Build TGB (Servo Headless)
 
 on:
   push:
-    tags: ["v*"]
+    branches: ["servo"]
   workflow_dispatch:
 
 jobs:
@@ -11,73 +11,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux build dependencies
+      - name: Install Servo build dependencies (No Wayland)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libxkbcommon-dev libwayland-dev
+            build-essential pkg-config cmake ninja-build clang llvm-dev libclang-dev \
+            gperf python3 python3-pip libssl-dev libunwind-dev libgl1-mesa-dev \
+            libosmesa6-dev libfontconfig1-dev libfreetype6-dev libharfbuzz-dev \
+            libdbus-1-dev libudev-dev
 
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
-      - name: Build release binary
-        env:
-          CARGO_PROFILE_RELEASE_LTO: thin
+      - name: Build TGB with Servo
         run: cargo build --release
 
       - name: Package Linux binary
-        run: tar -czf tgb-linux-x86_64.tar.gz -C target/release wlrun
+        run: tar -czf tgb-servo-linux-x86_64.tar.gz -C target/release tgb
 
       - uses: actions/upload-artifact@v4
         with:
-          name: tgb-linux-x86_64
-          path: tgb-linux-x86_64.tar.gz
-
-  termux-aarch64:
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Build inside Termux ARM64 container
-        run: |
-          mkdir -p out
-          chmod 777 out
-          docker run --rm -v "$PWD:/work" -w /work \
-            termux/termux-docker:aarch64 \
-            /data/data/com.termux/files/usr/bin/bash -elc '
-              pkg update -y
-              pkg install -y x11-repo
-              pkg update -y
-              pkg install -y rust clang pkg-config libxkbcommon libwayland
-              CARGO_TARGET_DIR=$HOME/target CARGO_PROFILE_RELEASE_LTO=thin cargo build --release
-              cp $HOME/target/release/wlrun /work/out/wlrun
-            '
-
-      - name: Package Termux binary
-        run: tar -czf tgb-termux-aarch64.tar.gz -C out wlrun
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: tgb-termux-aarch64
-          path: tgb-termux-aarch64.tar.gz
-
-  release:
-    needs: [linux-x86_64, termux-aarch64]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: release-assets
-          merge-multiple: true
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: release-assets/*.tar.gz
-          generate_release_notes: true
+          name: tgb-servo-linux-x86_64
+          path: tgb-servo-linux-x86_64.tar.gz
