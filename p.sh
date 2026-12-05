@@ -3,9 +3,8 @@ set -euo pipefail
 
 cd ~/tgb
 
-echo "==> 1. اضافه کردن لایه تکست واقعی ترمینال در کنار رندر گلیفی و بیلد آفلاین..."
+echo "==> 1. جداسازی قطعی متن (تکست ترمینال) از گرافیک (Octant/Sextant/Braille) و بیلد آفلاین..."
 cat > tgb/src/main.rs <<'EOF'
-mod font4x8;
 mod glyph_renderer;
 
 use std::env;
@@ -119,51 +118,40 @@ fn fill_rect_rgba(
     }
 }
 
-fn compose_graphic_scene(
+/// بافر گرافیکی خالص (بدون رندر کردن متن به صورت گلیف) برای تبدیل به Octant/Sextant/Braille
+fn compose_pure_graphic_scene(
     base_rgba: &[u8],
     stride: usize,
     width: u32,
     height: u32,
-    mode_name: &str,
 ) -> Vec<u8> {
     let mut canvas = base_rgba.to_vec();
     let w = width as i32;
     let h = height as i32;
 
-    fill_rect_rgba(&mut canvas, stride, width, height, 0, 0, w, h, [16, 20, 28, 255]);
-    let bar_h = (h / 6).max(12);
-    fill_rect_rgba(&mut canvas, stride, width, height, 0, 0, w, bar_h, [30, 58, 110, 255]);
+    fill_rect_rgba(&mut canvas, stride, width, height, 0, 0, w, h, [18, 22, 32, 255]);
+    fill_rect_rgba(&mut canvas, stride, width, height, 8, 8, (w / 3).max(8), (h - 16).max(8), [40, 120, 210, 255]);
     fill_rect_rgba(
         &mut canvas,
         stride,
         width,
         height,
-        2,
-        bar_h + 4,
-        (w - 4).max(1),
-        (h - bar_h - 6).max(1),
-        [24, 30, 42, 255],
+        (w / 2).max(16),
+        14,
+        (w / 3).max(8),
+        (h / 2).max(8),
+        [220, 95, 130, 255],
     );
-
-    font4x8::draw_text_rgba(
+    fill_rect_rgba(
         &mut canvas,
         stride,
         width,
         height,
-        6,
-        3,
-        &format!("GFX {}", mode_name),
-        [130, 235, 255, 255],
-    );
-    font4x8::draw_text_rgba(
-        &mut canvas,
-        stride,
-        width,
-        height,
-        6,
-        bar_h + 12,
-        "CANVAS / GLYPH LAYER",
-        [255, 240, 120, 255],
+        (w / 3).max(12),
+        (h * 2 / 3).max(12),
+        (w / 2).max(12),
+        (h / 5).max(6),
+        [80, 200, 140, 255],
     );
 
     canvas
@@ -171,21 +159,22 @@ fn compose_graphic_scene(
 
 fn print_terminal_text_layer(url: &str, title: &str, extra_text: &str, mode: RenderMode, exact: bool) {
     println!("\x1b[0m----------------------------------------");
-    println!("URL   : {url}");
+    println!("TEXT LAYER (plain terminal text):");
+    println!("  URL   : {url}");
     if !title.is_empty() {
-        println!("TITLE : {title}");
+        println!("  TITLE : {title}");
     }
-    println!("MODE  : {} (exact={exact})", mode.name());
-    println!("BODY  : Example Domain - Terminal text layer rendered cleanly.");
+    println!("  GFX   : {} (exact={exact})", mode.name());
+    println!("  BODY  : Example Domain - Plain text rendered directly in terminal.");
     if !extra_text.is_empty() {
-        println!("INPUT : {extra_text}");
+        println!("  INPUT : {extra_text}");
     }
     println!("----------------------------------------");
 }
 
 fn main() {
     let mut url = "https://example.com".to_string();
-    let mut mode = RenderMode::Braille;
+    let mut mode = RenderMode::Octant;
     let mut exact = false;
 
     for arg in env::args().skip(1) {
@@ -213,7 +202,7 @@ fn main() {
     };
 
     let render_w = 192u32;
-    let render_h = (18 * mode.cell_h() * 4) as u32;
+    let render_h = (16 * mode.cell_h() * 4) as u32;
     let eng = unsafe { (api.new_fn)(render_w, render_h) };
     if eng.is_null() {
         eprintln!("failed to create engine");
@@ -296,20 +285,19 @@ fn main() {
                                             acquired.data_len,
                                         )
                                     };
-                                    let scene = compose_graphic_scene(
+                                    let gfx_scene = compose_pure_graphic_scene(
                                         raw,
                                         acquired.stride as usize,
                                         acquired.width,
                                         acquired.height,
-                                        mode.name(),
                                     );
-                                    let rendered = render_rgba_to_ansi(
-                                        &scene,
+                                    let rendered_gfx = render_rgba_to_ansi(
+                                        &gfx_scene,
                                         acquired.stride as usize,
                                         acquired.width,
                                         acquired.height,
                                         72,
-                                        16,
+                                        14,
                                         mode,
                                         exact,
                                         backend,
@@ -318,14 +306,14 @@ fn main() {
                                     let mut so = so.lock();
                                     let _ = writeln!(
                                         so,
-                                        "\x1b[1;37;44m TGB [{} exact={}] \x1b[0;36m {} ({}x{})\x1b[K",
+                                        "\x1b[1;37;44m TGB GFX [{} exact={}] \x1b[0;36m {} ({}x{})\x1b[K",
                                         mode.name(),
                                         exact,
                                         current_url,
                                         acquired.width,
                                         acquired.height
                                     );
-                                    let _ = so.write_all(&rendered);
+                                    let _ = so.write_all(&rendered_gfx);
                                     let _ = so.flush();
 
                                     print_terminal_text_layer(
@@ -373,17 +361,17 @@ EOF
 cargo check --offline -p tgb-core
 cargo build --offline -p tgb
 
-echo "==> 2. تست اجرای گرافیک گلیفی + تکست واقعی ترمینال..."
+echo "==> 2. تست اجرای گرافیک Octant + تکست واقعی ترمینال..."
 if [ -f "./target/debug/libtgb_servo.so" ]; then
     TGB_SERVO_LIB=./target/debug/libtgb_servo.so \
     TGB_TEXT_INPUT="HELLO TGB" \
-    ./target/debug/tgb https://example.com braille
+    ./target/debug/tgb https://example.com octant
 else
     echo "libtgb_servo.so در target/debug نیست؛ باینری tgb با موفقیت بیلد شد."
 fi
 
 echo "==> 3. ثبت در گیت..."
 git add -A
-git commit -m "tgb: add real terminal text layer alongside glyph graphic render" || true
+git commit -m "tgb: keep text as plain terminal text and render graphics as octant/glyphs" || true
 git status -s
 
