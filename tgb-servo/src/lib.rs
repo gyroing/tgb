@@ -1,6 +1,7 @@
 mod servo_backend;
 
 use std::collections::VecDeque;
+use std::ffi::CString;
 use std::os::raw::{c_char, c_int};
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,21 +83,6 @@ impl DoubleBuffer {
             if candidate == 0 { 1 } else { 0 }
         } else {
             candidate
-        }
-    }
-
-    fn sample_rgba(&self, x: u32, y: u32) -> Option<[u8; 4]> {
-        let slot = self.ready_slot? as usize;
-        if x >= self.width || y >= self.height {
-            return None;
-        }
-        let stride = (self.width as usize).saturating_mul(4);
-        let off = (y as usize).saturating_mul(stride).saturating_add((x as usize) * 4);
-        let buf = &self.slots[slot];
-        if off + 3 < buf.len() {
-            Some([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-        } else {
-            None
         }
     }
 
@@ -421,6 +407,21 @@ pub extern "C" fn tgb_engine_event_fd(ptr: *const TgbEngine) -> c_int {
         return -1;
     }
     unsafe { (*ptr).efd }
+}
+
+#[no_mangle]
+pub extern "C" fn tgb_engine_is_healthy(ptr: *const TgbEngine) -> c_int {
+    if ptr.is_null() {
+        return 0;
+    }
+    if unsafe { (*ptr).is_healthy() } { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn tgb_engine_backend_name() -> *const c_char {
+    static NAME: std::sync::OnceLock<CString> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| CString::new(servo_backend::backend_name()).unwrap_or_default())
+        .as_ptr()
 }
 
 #[no_mangle]
