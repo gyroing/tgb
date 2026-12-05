@@ -157,6 +157,7 @@ struct SharedState {
     events: VecDeque<Event>,
     buf: DoubleBuffer,
     last_ascii_preview: String,
+    frames_emitted: u64,
     tick: u8,
 }
 
@@ -184,6 +185,13 @@ impl TgbEngine {
             st.events.push_back(ev);
         }
         self.signal();
+    }
+
+    pub fn last_preview_len(&self) -> usize {
+        self.state
+            .lock()
+            .map(|s| s.last_ascii_preview.len())
+            .unwrap_or(0)
     }
 }
 
@@ -219,6 +227,7 @@ fn emit_frame_for_tab(
                 s.buf.ready_slot = Some(back_idx as SlotId);
                 let stride = w.saturating_mul(4);
                 s.last_ascii_preview = rgba_to_ascii_grid(&s.buf.slots[back_idx], w, h, stride, 80, 24);
+                s.frames_emitted = s.frames_emitted.saturating_add(1);
                 let meta = FrameMeta {
                     tab_id,
                     slot_id: back_idx as SlotId,
@@ -254,6 +263,7 @@ fn emit_frame_for_tab(
         let w = meta.width;
         let h = meta.height;
         s.last_ascii_preview = rgba_to_ascii_grid(&s.buf.slots[idx], w, h, stride, 80, 24);
+        s.frames_emitted = s.frames_emitted.saturating_add(1);
         s.events.push_back(Event::FrameReady(meta));
         true
     };
@@ -285,6 +295,7 @@ pub extern "C" fn tgb_engine_new(width: u32, height: u32) -> *mut TgbEngine {
         events: VecDeque::new(),
         buf: DoubleBuffer::new(w_init, h_init),
         last_ascii_preview: String::new(),
+        frames_emitted: 0,
         tick: 0,
     }));
 
