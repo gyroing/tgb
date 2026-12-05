@@ -1,6 +1,6 @@
 #[cfg(feature = "real-servo")]
 pub fn backend_name() -> &'static str {
-    "servo-0.9.0-34fde678-real"
+    "servo-0.9.0-34fde678"
 }
 
 #[cfg(not(feature = "real-servo"))]
@@ -16,13 +16,13 @@ pub struct ServoEngineWrapper {
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub frame_seq: u32,
-    pub engine: Option<servo::Servo>,
+    pub servo: servo::Servo,
 }
 
 #[cfg(feature = "real-servo")]
 impl ServoEngineWrapper {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
-        // اتصال واقعی به ServoBuilder و RenderingContext در rev 34fde678 اینجا تکمیل می‌شود.
+        let servo = servo::ServoBuilder::default().build();
         Ok(Self {
             width: width.max(1),
             height: height.max(1),
@@ -30,7 +30,7 @@ impl ServoEngineWrapper {
             scroll_x: 0.0,
             scroll_y: 0.0,
             frame_seq: 0,
-            engine: None,
+            servo,
         })
     }
 
