@@ -79,8 +79,8 @@ fn main() {
             .expect("Failed to create headless software rendering context"),
     );
 
-    let servo = ServoBuilder::new(rendering_context.clone()).build();
-    let _webview = WebViewBuilder::new(&servo)
+    let servo = ServoBuilder::default().build();
+    let _webview = WebViewBuilder::new(&servo, rendering_context.clone())
         .url(url)
         .delegate(Rc::new(TgbDelegate))
         .build();
@@ -97,7 +97,7 @@ fn main() {
     loop {
         servo.spin_event_loop();
 
-        if let Some(img) = rendering_context.read_to_image(rect) {
+        if let Some(img) = rendering_context.read_to_image(rect.into()) {
             blit_rgba_to_terminal(img.as_raw(), width as usize, height as usize, &mut frame_out);
         }
 

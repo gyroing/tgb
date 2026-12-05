@@ -4,7 +4,7 @@ version = "0.3.0"
 edition = "2021"
 
 [dependencies]
-servo = { git = "https://github.com/servo/servo", branch = "main" }
+servo = { git = "https://github.com/servo/servo", rev = "34fde678" }
 url = "2"
 libc = "0.2"
 euclid = "0.22"
