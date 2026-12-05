@@ -1,6 +1,5 @@
 use crate::compositor::TextSpan;
 
-/// Holds real-text overlay spans extracted from DOM or UI chrome.
 pub struct TextOverlay {
     pub enabled: bool,
     pub spans: Vec<TextSpan>,
@@ -19,12 +18,6 @@ impl TextOverlay {
         self.enabled
     }
 
-    pub fn set_spans(&mut self, spans: Vec<TextSpan>) {
-        self.spans = spans;
-    }
-
-    /// Parses compact line protocol (`col|row|r,g,b|text`) produced by DOM text extraction.
-    #[allow(dead_code)]
     pub fn load_from_wire(&mut self, payload: &str, row_offset: usize) {
         self.spans.clear();
         for line in payload.lines() {
@@ -39,9 +32,9 @@ impl TextOverlay {
             };
             let mut ch_rgb = rgb.split(',');
             let fg = (
-                ch_rgb.next().and_then(|v| v.parse().ok()).unwrap_or(240),
-                ch_rgb.next().and_then(|v| v.parse().ok()).unwrap_or(240),
-                ch_rgb.next().and_then(|v| v.parse().ok()).unwrap_or(240),
+                ch_rgb.next().and_then(|v| v.parse().ok()).unwrap_or(230),
+                ch_rgb.next().and_then(|v| v.parse().ok()).unwrap_or(230),
+                ch_rgb.next().and_then(|v| v.parse().ok()).unwrap_or(230),
             );
             if !text.trim().is_empty() {
                 self.spans.push(TextSpan {
@@ -56,26 +49,56 @@ impl TextOverlay {
     }
 }
 
-/// DOM walker script to extract visible text bounding boxes mapped to terminal cells (2x4 px per cell).
-#[allow(dead_code)]
-pub const EXTRACT_TEXT_JS: &str = r#"
-(() => {
+/// Extracts visible words with exact terminal (col, row) and original RGB color,
+/// and hides in-page pixel text when Hybrid mode is active so real UTF-8 text replaces it cleanly.
+pub fn build_extract_js(hide_in_page: bool) -> String {
+    let hide_flag = if hide_in_page { "true" } else { "false" };
+    format!(
+        r#"(() => {{
+  const hide = {hide_flag};
+  let st = document.getElementById('__tgb_hide_text');
+  if (!st && document.head) {{
+    st = document.createElement('style');
+    st.id = '__tgb_hide_text';
+    st.textContent = '* {{ color: transparent !important; text-shadow: none !important; }}';
+    document.head.appendChild(st);
+  }}
+  if (st) st.disabled = true;
+
   const out = [];
-  const w = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
-  let node;
-  while ((node = w.nextNode())) {
-    const txt = node.nodeValue.replace(/\s+/g, ' ').trim();
-    if (!txt) continue;
+  if (hide && document.body) {{
+    const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     const range = document.createRange();
-    range.selectNodeContents(node);
-    const rect = range.getBoundingClientRect();
-    if (rect.width < 1 || rect.height < 1 || rect.bottom < 0 || rect.top > window.innerHeight) continue;
-    const cs = getComputedStyle(node.parentElement);
-    const m = (cs.color || '').match(/\d+/g) || [240, 240, 240];
-    const col = Math.max(0, Math.floor(rect.left / 2));
-    const row = Math.max(0, Math.floor(rect.top / 4));
-    out.push(`${col}|${row}|${m[0]},${m[1]},${m[2]}|${txt}`);
-  }
+    let node;
+    while ((node = w.nextNode())) {{
+      const val = node.nodeValue || '';
+      if (!val.trim()) continue;
+      const parent = node.parentElement;
+      if (!parent) continue;
+      const tag = parent.tagName;
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
+      const cs = getComputedStyle(parent);
+      if (cs.visibility === 'hidden' || cs.display === 'none') continue;
+      const m = (cs.color || '').match(/\d+/g) || [20, 20, 20];
+      const rgb = `${{m[0]}},${{m[1]}},${{m[2]}}`;
+
+      const re = /\S+/g;
+      let match;
+      while ((match = re.exec(val)) !== null) {{
+        range.setStart(node, match.index);
+        range.setEnd(node, match.index + match[0].length);
+        const rect = range.getBoundingClientRect();
+        if (rect.width < 1 || rect.height < 1) continue;
+        if (rect.bottom < 0 || rect.top > window.innerHeight) continue;
+        const col = Math.max(0, Math.floor(rect.left / 2));
+        const row = Math.max(0, Math.floor(rect.top / 4));
+        out.push(`${{col}}|${{row}}|${{rgb}}|${{match[0]}}`);
+      }}
+    }}
+  }}
+
+  if (st) st.disabled = !hide;
   return out.join('\n');
-})()
-"#;
+}})()"#
+    )
+}
