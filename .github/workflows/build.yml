@@ -1,0 +1,59 @@
+name: Build Linux & Termux
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libxkbcommon-dev libwayland-dev
+
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+
+      - name: Build release binary
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+        run: cargo build --release
+
+      - name: Package Linux binary
+        run: tar -czf tgb-linux-x86_64.tar.gz -C target/release wlrun
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tgb-linux-x86_64
+          path: tgb-linux-x86_64.tar.gz
+
+  termux-aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build inside Termux ARM64 container
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work \
+            termux/termux-docker:aarch64 \
+            /data/data/com.termux/files/usr/bin/bash -lc '
+              pkg update -y
+              pkg install -y rust clang pkg-config libxkbcommon wayland
+              CARGO_PROFILE_RELEASE_LTO=thin cargo build --release
+            '
+
+      - name: Package Termux binary
+        run: tar -czf tgb-termux-aarch64.tar.gz -C target/release wlrun
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tgb-termux-aarch64
+          path: tgb-termux-aarch64.tar.gz
