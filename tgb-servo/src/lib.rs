@@ -187,10 +187,21 @@ impl TgbEngine {
         self.signal();
     }
 
+    pub fn is_healthy(&self) -> bool {
+        self.efd >= 0 && self.running.load(Ordering::SeqCst)
+    }
+
     pub fn last_preview_len(&self) -> usize {
         self.state
             .lock()
             .map(|s| s.last_ascii_preview.len())
+            .unwrap_or(0)
+    }
+
+    pub fn frames_emitted(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|s| s.frames_emitted)
             .unwrap_or(0)
     }
 }
@@ -410,6 +421,22 @@ pub extern "C" fn tgb_engine_event_fd(ptr: *const TgbEngine) -> c_int {
         return -1;
     }
     unsafe { (*ptr).efd }
+}
+
+#[no_mangle]
+pub extern "C" fn tgb_engine_frames_emitted(ptr: *const TgbEngine) -> u64 {
+    if ptr.is_null() {
+        return 0;
+    }
+    unsafe { (*ptr).frames_emitted() }
+}
+
+#[no_mangle]
+pub extern "C" fn tgb_engine_preview_len(ptr: *const TgbEngine) -> usize {
+    if ptr.is_null() {
+        return 0;
+    }
+    unsafe { (*ptr).last_preview_len() }
 }
 
 #[no_mangle]
