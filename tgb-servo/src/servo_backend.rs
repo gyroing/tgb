@@ -16,6 +16,7 @@ pub struct ServoEngineWrapper {
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub frame_seq: u32,
+    pub dirty: bool,
     pub servo: servo::Servo,
 }
 
@@ -30,6 +31,7 @@ impl ServoEngineWrapper {
             scroll_x: 0.0,
             scroll_y: 0.0,
             frame_seq: 0,
+            dirty: true,
             servo,
         })
     }
@@ -37,6 +39,7 @@ impl ServoEngineWrapper {
     pub fn resize(&mut self, width: u32, height: u32) {
         self.width = width.max(1);
         self.height = height.max(1);
+        self.dirty = true;
         self.servo.spin();
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
@@ -45,6 +48,7 @@ impl ServoEngineWrapper {
         self.url = url.to_string();
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
+        self.dirty = true;
         self.servo.spin();
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
@@ -52,11 +56,13 @@ impl ServoEngineWrapper {
     pub fn scroll(&mut self, dx: f32, dy: f32) {
         self.scroll_x += dx;
         self.scroll_y += dy;
+        self.dirty = true;
         self.servo.spin();
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
 
     pub fn text_input(&mut self, _text: &str) {
+        self.dirty = true;
         self.servo.spin();
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
@@ -101,6 +107,7 @@ impl ServoEngineWrapper {
             }
         }
 
+        self.dirty = false;
         self.frame_seq = self.frame_seq.wrapping_add(1);
         Ok(true)
     }
