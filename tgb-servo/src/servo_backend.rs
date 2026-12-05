@@ -105,13 +105,12 @@ impl ServoEngineWrapper {
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
 
-    pub fn render_frame(
-        &mut self,
+    fn blit_rgba_surface(
+        &self,
         width: u32,
         height: u32,
         rgba_out: &mut [u8],
-    ) -> Result<bool, String> {
-        self.servo.spin();
+    ) -> Result<(), String> {
         let w = width.max(1);
         let h = height.max(1);
         let stride = (w as usize).saturating_mul(4);
@@ -144,7 +143,17 @@ impl ServoEngineWrapper {
                 rgba_out[off + 3] = 255;
             }
         }
+        Ok(())
+    }
 
+    pub fn render_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba_out: &mut [u8],
+    ) -> Result<bool, String> {
+        self.servo.spin();
+        self.blit_rgba_surface(width, height, rgba_out)?;
         self.dirty = false;
         self.frame_seq = self.frame_seq.wrapping_add(1);
         Ok(true)
