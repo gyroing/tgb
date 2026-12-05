@@ -9,6 +9,35 @@ use std::thread::{self, JoinHandle};
 
 use tgb_core::{Command, Event, FrameMeta, SlotId, TabId};
 
+const ASCII_RAMP: &[u8] = b" .:-=+*#%@";
+
+fn rgba_to_ascii_grid(rgba: &[u8], width: u32, height: u32, stride: u32, cols: u32, rows: u32) -> String {
+    let w = width.max(1) as usize;
+    let h = height.max(1) as usize;
+    let st = stride.max(4) as usize;
+    let c = cols.max(1) as usize;
+    let r = rows.max(1) as usize;
+    let mut out = String::with_capacity(r.saturating_mul(c + 1));
+
+    for gy in 0..r {
+        let sy = ((gy * h) / r).min(h - 1);
+        for gx in 0..c {
+            let sx = ((gx * w) / c).min(w - 1);
+            let off = sy.saturating_mul(st).saturating_add(sx.saturating_mul(4));
+            let glyph = if off + 2 < rgba.len() {
+                let lum = ((rgba[off] as u32) * 30 + (rgba[off + 1] as u32) * 59 + (rgba[off + 2] as u32) * 11) / 100;
+                let idx = ((lum as usize) * (ASCII_RAMP.len() - 1)) / 255;
+                ASCII_RAMP[idx] as char
+            } else {
+                ' '
+            };
+            out.push(glyph);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 struct DoubleBuffer {
     slots: [Vec<u8>; 2],
     width: u32,
@@ -53,6 +82,21 @@ impl DoubleBuffer {
             if candidate == 0 { 1 } else { 0 }
         } else {
             candidate
+        }
+    }
+
+    fn sample_rgba(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        let slot = self.ready_slot? as usize;
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let stride = (self.width as usize).saturating_mul(4);
+        let off = (y as usize).saturating_mul(stride).saturating_add((x as usize) * 4);
+        let buf = &self.slots[slot];
+        if off + 3 < buf.len() {
+            Some([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+        } else {
+            None
         }
     }
 
@@ -112,6 +156,7 @@ struct SharedState {
     cmds: VecDeque<Command>,
     events: VecDeque<Event>,
     buf: DoubleBuffer,
+    last_ascii_preview: String,
     tick: u8,
 }
 
@@ -172,13 +217,15 @@ fn emit_frame_for_tab(
         match engine.render_frame(w, h, &mut s.buf.slots[back_idx][..]) {
             Ok(true) => {
                 s.buf.ready_slot = Some(back_idx as SlotId);
+                let stride = w.saturating_mul(4);
+                s.last_ascii_preview = rgba_to_ascii_grid(&s.buf.slots[back_idx], w, h, stride, 80, 24);
                 let meta = FrameMeta {
                     tab_id,
                     slot_id: back_idx as SlotId,
                     _pad: [0; 3],
                     width: w,
                     height: h,
-                    stride: w.saturating_mul(4),
+                    stride,
                     data_ptr: s.buf.slots[back_idx].as_ptr() as usize,
                     data_len: s.buf.slots[back_idx].len(),
                 };
@@ -202,6 +249,11 @@ fn emit_frame_for_tab(
         s.tick = s.tick.wrapping_add(16);
         let t = s.tick;
         let meta = s.buf.publish_stub_pattern(tab_id, t);
+        let idx = meta.slot_id as usize;
+        let stride = meta.stride;
+        let w = meta.width;
+        let h = meta.height;
+        s.last_ascii_preview = rgba_to_ascii_grid(&s.buf.slots[idx], w, h, stride, 80, 24);
         s.events.push_back(Event::FrameReady(meta));
         true
     };
@@ -232,6 +284,7 @@ pub extern "C" fn tgb_engine_new(width: u32, height: u32) -> *mut TgbEngine {
         cmds: VecDeque::new(),
         events: VecDeque::new(),
         buf: DoubleBuffer::new(w_init, h_init),
+        last_ascii_preview: String::new(),
         tick: 0,
     }));
 
