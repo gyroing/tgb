@@ -1,9 +1,11 @@
+mod compositor;
+mod input;
 mod render;
+mod text_overlay;
 
-use std::io::{self, Write};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use euclid::{Point2D, Rect, Size2D};
@@ -13,10 +15,14 @@ use servo::{
 };
 use url::Url;
 
+use compositor::HybridCompositor;
+use input::{poll_event, terminal_size, TermEvent, TermGuard};
+use text_overlay::TextOverlay;
+
 static FRAME_READY: AtomicBool = AtomicBool::new(false);
 static QUIT: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn on_sigint(_: libc::c_int) {
+extern "C" fn on_signal(_: libc::c_int) {
     QUIT.store(true, Ordering::SeqCst);
 }
 
@@ -28,6 +34,7 @@ impl WebViewDelegate for TgbDelegate {
     }
 }
 
+/// Disables Android Scudo Heap Tagging (TBI / 0xB4 pointer tag) before Servo/mozjs initializes.
 #[cfg(target_os = "android")]
 fn disable_android_heap_tagging() {
     extern "C" {
@@ -38,63 +45,13 @@ fn disable_android_heap_tagging() {
     }
 }
 
-fn terminal_size() -> (usize, usize) {
-    unsafe {
-        let mut ws: libc::winsize = std::mem::zeroed();
-        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0
-            && ws.ws_col > 0
-            && ws.ws_row > 0
-        {
-            return (ws.ws_col as usize, ws.ws_row as usize);
-        }
-    }
-    (80, 24)
-}
-
-fn blit_rgba_to_terminal(rgba: &[u8], width: usize, height: usize, out: &mut Vec<u8>) {
-    out.clear();
-    out.extend_from_slice(b"\x1b[H");
-
-    let cols = width / 2;
-    let rows = height / 4;
-
-    for row in 0..rows {
-        for col in 0..cols {
-            let mut block = [[0u8; 3]; 8];
-            for dy in 0..4 {
-                for dx in 0..2 {
-                    let px = col * 2 + dx;
-                    let py = row * 4 + dy;
-                    let idx = (py * width + px) * 4;
-                    block[dy * 2 + dx] = [rgba[idx], rgba[idx + 1], rgba[idx + 2]];
-                }
-            }
-
-            let (mask, fg, bg) = render::cluster_octant_fast(&block);
-            let ch = char::from_u32(render::mask_to_octant(mask)).unwrap_or(' ');
-
-            let _ = write!(
-                out,
-                "\x1b[38;2;{};{};{};48;2;{};{};{}m{}",
-                fg.0, fg.1, fg.2, bg.0, bg.1, bg.2, ch
-            );
-        }
-        if row + 1 < rows {
-            out.extend_from_slice(b"\x1b[0m\r\n");
-        }
-    }
-    out.extend_from_slice(b"\x1b[0m");
-    let _ = io::stdout().write_all(out);
-    let _ = io::stdout().flush();
-}
-
 fn main() {
     #[cfg(target_os = "android")]
     disable_android_heap_tagging();
 
     unsafe {
-        libc::signal(libc::SIGINT, on_sigint as usize);
-        libc::signal(libc::SIGTERM, on_sigint as usize);
+        libc::signal(libc::SIGINT, on_signal as usize);
+        libc::signal(libc::SIGTERM, on_signal as usize);
     }
 
     let target_url = std::env::args()
@@ -103,8 +60,10 @@ fn main() {
     let url = Url::parse(&target_url).expect("Invalid URL");
 
     let (cols, rows) = terminal_size();
+    let bar_rows = if rows > 4 { 1 } else { 0 };
+    let view_rows = rows.saturating_sub(bar_rows).max(1);
     let width = (cols * 2) as u32;
-    let height = (rows * 4) as u32;
+    let height = (view_rows * 4) as u32;
 
     let rendering_context = Rc::new(
         SoftwareRenderingContext::new(PhysicalSize::new(width, height))
@@ -117,28 +76,74 @@ fn main() {
         .delegate(Rc::new(TgbDelegate))
         .build();
 
-    let _ = io::stdout().write_all(b"\x1b[?1049h\x1b[?25l");
-    let _ = io::stdout().flush();
+    let _guard = TermGuard::enter();
+    let mut comp = HybridCompositor::new(cols, rows);
+    let mut overlay = TextOverlay::new();
 
-    let mut frame_out = Vec::with_capacity(width as usize * height as usize);
     let rect = Rect::new(
         Point2D::new(0, 0),
         Size2D::new(width as i32, height as i32),
     );
 
+    let mut frame_count: u32 = 0;
+    let mut fps: u32 = 0;
+    let mut fps_timer = Instant::now();
+    let mut bar_dirty = true;
+
     while !QUIT.load(Ordering::SeqCst) {
+        while let Some(ev) = poll_event() {
+            match ev {
+                TermEvent::Quit => QUIT.store(true, Ordering::SeqCst),
+                TermEvent::ToggleTextOverlay => {
+                    overlay.toggle();
+                    comp.invalidate();
+                    FRAME_READY.store(true, Ordering::SeqCst);
+                    bar_dirty = true;
+                }
+                TermEvent::ForceRedraw => {
+                    comp.invalidate();
+                    FRAME_READY.store(true, Ordering::SeqCst);
+                    bar_dirty = true;
+                }
+                TermEvent::Scroll(_) | TermEvent::Click(_, _) => {
+                    // Ready to forward into Servo input APIs once target revision signatures are locked.
+                }
+            }
+        }
+
         servo.spin_event_loop();
 
-        if FRAME_READY.swap(false, Ordering::SeqCst) {
+        let has_frame = FRAME_READY.swap(false, Ordering::SeqCst);
+        if has_frame {
             webview.paint();
             if let Some(img) = rendering_context.read_to_image(rect.into()) {
-                blit_rgba_to_terminal(img.as_raw(), width as usize, height as usize, &mut frame_out);
+                comp.draw_rgba_octant(img.as_raw(), width as usize, height as usize, bar_rows);
+                if overlay.enabled {
+                    comp.overlay_text(&overlay.spans);
+                }
+                frame_count += 1;
             }
+        }
+
+        if fps_timer.elapsed() >= Duration::from_secs(1) {
+            fps = frame_count;
+            frame_count = 0;
+            fps_timer = Instant::now();
+            bar_dirty = true;
+        }
+
+        if bar_rows > 0 && (bar_dirty || has_frame) {
+            let mode = if overlay.enabled { "HYBRID" } else { "OCTANT" };
+            let status = format!(
+                " TGB [{mode}] {fps}fps | {target_url}  (q:quit  t:mode  r:redraw)"
+            );
+            comp.draw_bar(0, &status, (235, 240, 255), (24, 30, 44));
+            bar_dirty = false;
+            let _ = comp.flush();
+        } else if has_frame {
+            let _ = comp.flush();
         }
 
         std::thread::sleep(Duration::from_millis(16));
     }
-
-    let _ = io::stdout().write_all(b"\x1b[0m\x1b[?25h\x1b[?1049l");
-    let _ = io::stdout().flush();
 }
