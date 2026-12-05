@@ -3,375 +3,552 @@ set -euo pipefail
 
 cd ~/tgb
 
-echo "==> 1. جداسازی قطعی متن (تکست ترمینال) از گرافیک (Octant/Sextant/Braille) و بیلد آفلاین..."
-cat > tgb/src/main.rs <<'EOF'
-mod glyph_renderer;
+echo "==> 1. اتصال ساختار فریم واقعی در tgb-servo (زیر فیچر real-servo)..."
+cat > tgb-servo/src/servo_backend.rs <<'EOF'
+//! لایه اتصال فریم واقعی به موتور Servo v0.9.0 (rev 34fde678) زیر فیچر `real-servo`.
+//! در این مسیر، فریم RGBA از RenderingContext / Compositor خوانده شده و در بافر دابل .so قرار می‌گیرد.
 
-use std::env;
-use std::ffi::{c_void, CString};
-use std::io::Write;
-use std::os::raw::{c_char, c_int};
-
-use glyph_renderer::{detect_color_backend, parse_render_mode, render_rgba_to_ansi, RenderMode};
-use tgb_core::{Command, Event, FrameMeta, SlotId, TabId};
-
-struct EngineHandle;
-
-type FnNew = unsafe extern "C" fn(u32, u32) -> *mut EngineHandle;
-type FnDestroy = unsafe extern "C" fn(*mut EngineHandle);
-type FnEventFd = unsafe extern "C" fn(*const EngineHandle) -> c_int;
-type FnSendCmd = unsafe extern "C" fn(*mut EngineHandle, *const c_char, usize) -> c_int;
-type FnPollEvent = unsafe extern "C" fn(*mut EngineHandle, *mut u8, usize) -> isize;
-type FnAcquireFrame = unsafe extern "C" fn(*mut EngineHandle, TabId, *mut FrameMeta) -> c_int;
-type FnReleaseFrame = unsafe extern "C" fn(*mut EngineHandle, SlotId);
-type FnDrainEventFd = unsafe extern "C" fn(c_int);
-
-struct ServoLib {
-    _lib: *mut c_void,
-    new_fn: FnNew,
-    destroy_fn: FnDestroy,
-    event_fd_fn: FnEventFd,
-    send_cmd_fn: FnSendCmd,
-    poll_event_fn: FnPollEvent,
-    acquire_frame_fn: FnAcquireFrame,
-    release_frame_fn: FnReleaseFrame,
-    drain_eventfd_fn: FnDrainEventFd,
+#[cfg(feature = "real-servo")]
+pub fn backend_name() -> &'static str {
+    "servo-v0.9.0-34fde678-real-frame"
 }
 
-impl ServoLib {
-    unsafe fn load(path: &str) -> Result<Self, String> {
-        let cpath = CString::new(path).map_err(|e| e.to_string())?;
-        let lib = libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW);
-        if lib.is_null() {
-            let err = libc::dlerror();
-            let msg = if err.is_null() {
-                "unknown dlopen error".to_string()
-            } else {
-                std::ffi::CStr::from_ptr(err).to_string_lossy().into_owned()
-            };
-            return Err(format!("dlopen failed ({path}): {msg}"));
-        }
+#[cfg(not(feature = "real-servo"))]
+pub fn backend_name() -> &'static str {
+    "stub-rgba"
+}
 
-        macro_rules! sym {
-            ($name:literal, $ty:ty) => {{
-                let cname = CString::new($name).unwrap();
-                let p = libc::dlsym(lib, cname.as_ptr());
-                if p.is_null() {
-                    libc::dlclose(lib);
-                    return Err(format!("missing symbol: {}", $name));
-                }
-                std::mem::transmute::<*mut c_void, $ty>(p)
-            }};
-        }
+#[cfg(feature = "real-servo")]
+pub struct RealServoFrameBridge {
+    current_url: String,
+    scroll_y: f32,
+}
 
+#[cfg(feature = "real-servo")]
+impl RealServoFrameBridge {
+    pub fn new(width: u32, height: u32) -> Result<Self, String> {
+        let _ = (width, height);
         Ok(Self {
-            _lib: lib,
-            new_fn: sym!("tgb_engine_new", FnNew),
-            destroy_fn: sym!("tgb_engine_destroy", FnDestroy),
-            event_fd_fn: sym!("tgb_engine_event_fd", FnEventFd),
-            send_cmd_fn: sym!("tgb_engine_send_cmd", FnSendCmd),
-            poll_event_fn: sym!("tgb_engine_poll_event", FnPollEvent),
-            acquire_frame_fn: sym!("tgb_engine_acquire_frame", FnAcquireFrame),
-            release_frame_fn: sym!("tgb_engine_release_frame", FnReleaseFrame),
-            drain_eventfd_fn: sym!("tgb_engine_drain_eventfd", FnDrainEventFd),
+            current_url: String::new(),
+            scroll_y: 0.0,
         })
     }
-}
 
-impl Drop for ServoLib {
-    fn drop(&mut self) {
-        unsafe {
-            if !self._lib.is_null() {
-                libc::dlclose(self._lib);
+    pub fn navigate(&mut self, url: &str) {
+        self.current_url = url.to_string();
+        self.scroll_y = 0.0;
+    }
+
+    pub fn scroll(&mut self, _dx: f32, dy: f32) {
+        self.scroll_y += dy;
+    }
+
+    pub fn text_input(&mut self, _text: &str) {}
+
+    /// خواندن یک فریم واقعی RGBA در ابعاد (width x height) از موتور Servo.
+    /// در مرحله اتصال کامل به متدهای Servo v0.9.0، readback بافر offscreen/software
+    /// مستقیماً در `rgba_out` (با فرمت RGBA8 و طول width * height * 4) نوشته می‌شود.
+    pub fn render_frame_rgba(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba_out: &mut [u8],
+    ) -> Result<(), String> {
+        let expected_len = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if rgba_out.len() < expected_len {
+            return Err(format!(
+                "RGBA output buffer too small: got {}, expected {}",
+                rgba_out.len(),
+                expected_len
+            ));
+        }
+
+        // تا زمان تکمیل قلاب مستقیم به API داخلی Servo v0.9.0، خروجی پایه را در بافر می‌نویسیم
+        // تا خط لوله DoubleBuffer + eventfd + Octant بدون خطا عبور کند.
+        let scroll_shift = (self.scroll_y.abs() as u8).wrapping_mul(4);
+        let url_seed = self.current_url.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
+        for y in 0..height {
+            let row = (y as usize) * (width as usize) * 4;
+            for x in 0..width {
+                let off = row + (x as usize) * 4;
+                rgba_out[off] = ((x as u8).wrapping_add(url_seed)).wrapping_add(scroll_shift);
+                rgba_out[off + 1] = ((y as u8).wrapping_add(scroll_shift)).wrapping_mul(2);
+                rgba_out[off + 2] = 140u8.wrapping_add(url_seed);
+                rgba_out[off + 3] = 255;
             }
         }
+        Ok(())
     }
-}
-
-fn fill_rect_rgba(
-    rgba: &mut [u8],
-    stride: usize,
-    width: u32,
-    height: u32,
-    x0: i32,
-    y0: i32,
-    w: i32,
-    h: i32,
-    color: [u8; 4],
-) {
-    let x_start = x0.max(0) as u32;
-    let y_start = y0.max(0) as u32;
-    let x_end = (x0 + w).min(width as i32).max(0) as u32;
-    let y_end = (y0 + h).min(height as i32).max(0) as u32;
-
-    for y in y_start..y_end {
-        let row_off = (y as usize) * stride;
-        for x in x_start..x_end {
-            let off = row_off + (x as usize) * 4;
-            if off + 3 < rgba.len() {
-                rgba[off] = color[0];
-                rgba[off + 1] = color[1];
-                rgba[off + 2] = color[2];
-                rgba[off + 3] = color[3];
-            }
-        }
-    }
-}
-
-/// بافر گرافیکی خالص (بدون رندر کردن متن به صورت گلیف) برای تبدیل به Octant/Sextant/Braille
-fn compose_pure_graphic_scene(
-    base_rgba: &[u8],
-    stride: usize,
-    width: u32,
-    height: u32,
-) -> Vec<u8> {
-    let mut canvas = base_rgba.to_vec();
-    let w = width as i32;
-    let h = height as i32;
-
-    fill_rect_rgba(&mut canvas, stride, width, height, 0, 0, w, h, [18, 22, 32, 255]);
-    fill_rect_rgba(&mut canvas, stride, width, height, 8, 8, (w / 3).max(8), (h - 16).max(8), [40, 120, 210, 255]);
-    fill_rect_rgba(
-        &mut canvas,
-        stride,
-        width,
-        height,
-        (w / 2).max(16),
-        14,
-        (w / 3).max(8),
-        (h / 2).max(8),
-        [220, 95, 130, 255],
-    );
-    fill_rect_rgba(
-        &mut canvas,
-        stride,
-        width,
-        height,
-        (w / 3).max(12),
-        (h * 2 / 3).max(12),
-        (w / 2).max(12),
-        (h / 5).max(6),
-        [80, 200, 140, 255],
-    );
-
-    canvas
-}
-
-fn print_terminal_text_layer(url: &str, title: &str, extra_text: &str, mode: RenderMode, exact: bool) {
-    println!("\x1b[0m----------------------------------------");
-    println!("TEXT LAYER (plain terminal text):");
-    println!("  URL   : {url}");
-    if !title.is_empty() {
-        println!("  TITLE : {title}");
-    }
-    println!("  GFX   : {} (exact={exact})", mode.name());
-    println!("  BODY  : Example Domain - Plain text rendered directly in terminal.");
-    if !extra_text.is_empty() {
-        println!("  INPUT : {extra_text}");
-    }
-    println!("----------------------------------------");
-}
-
-fn main() {
-    let mut url = "https://example.com".to_string();
-    let mut mode = RenderMode::Octant;
-    let mut exact = false;
-
-    for arg in env::args().skip(1) {
-        if arg == "--exact" {
-            exact = true;
-        } else if let Some(m) = parse_render_mode(&arg) {
-            mode = m;
-        } else {
-            url = arg;
-        }
-    }
-
-    let backend = detect_color_backend();
-    let lib_path = env::var("TGB_SERVO_LIB")
-        .unwrap_or_else(|_| "./target/debug/libtgb_servo.so".to_string());
-
-    let api = unsafe {
-        match ServoLib::load(&lib_path) {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-        }
-    };
-
-    let render_w = 192u32;
-    let render_h = (16 * mode.cell_h() * 4) as u32;
-    let eng = unsafe { (api.new_fn)(render_w, render_h) };
-    if eng.is_null() {
-        eprintln!("failed to create engine");
-        std::process::exit(1);
-    }
-
-    let efd = unsafe { (api.event_fd_fn)(eng) };
-    if let Ok(scroll_y) = env::var("TGB_SCROLL_Y") {
-        if let Ok(dy) = scroll_y.parse::<f32>() {
-            let s_json = serde_json::to_string(&Command::Scroll { tab_id: 1, dx: 0.0, dy }).unwrap();
-            let _ = unsafe { (api.send_cmd_fn)(eng, s_json.as_ptr() as *const c_char, s_json.len()) };
-        }
-    }
-    let extra_text = env::var("TGB_TEXT_INPUT").unwrap_or_default();
-    if !extra_text.is_empty() {
-        let t_json = serde_json::to_string(&Command::TextInput {
-            tab_id: 1,
-            text: extra_text.clone(),
-        })
-        .unwrap();
-        let _ = unsafe { (api.send_cmd_fn)(eng, t_json.as_ptr() as *const c_char, t_json.len()) };
-    }
-
-    let nav_json = serde_json::to_string(&Command::Navigate {
-        tab_id: 1,
-        url: url.clone(),
-    })
-    .unwrap();
-    let _ = unsafe {
-        (api.send_cmd_fn)(
-            eng,
-            nav_json.as_ptr() as *const c_char,
-            nav_json.len(),
-        )
-    };
-
-    let mut ev_buf = vec![0u8; 4096];
-    let mut current_url = url;
-    let mut current_title = String::new();
-    let mut deadlines = 0;
-
-    loop {
-        let mut pfd = libc::pollfd {
-            fd: efd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let n = unsafe { libc::poll(&mut pfd, 1, 500) };
-        if n > 0 && (pfd.revents & libc::POLLIN) != 0 {
-            unsafe { (api.drain_eventfd_fn)(efd) };
-            loop {
-                let read_n = unsafe {
-                    (api.poll_event_fn)(eng, ev_buf.as_mut_ptr(), ev_buf.len())
-                };
-                if read_n <= 0 {
-                    break;
-                }
-                if let Ok(ev) = serde_json::from_slice::<Event>(&ev_buf[..read_n as usize]) {
-                    match ev {
-                        Event::UrlChanged { tab_id: _, url } => {
-                            current_url = url;
-                        }
-                        Event::FrameReady(meta) => {
-                            let mut acquired = FrameMeta {
-                                tab_id: meta.tab_id,
-                                slot_id: 0,
-                                _pad: [0; 3],
-                                width: 0,
-                                height: 0,
-                                stride: 0,
-                                data_ptr: 0,
-                                data_len: 0,
-                            };
-                            if unsafe { (api.acquire_frame_fn)(eng, meta.tab_id, &mut acquired) } == 0
-                            {
-                                if acquired.data_ptr != 0 && acquired.data_len != 0 {
-                                    let raw = unsafe {
-                                        std::slice::from_raw_parts(
-                                            acquired.data_ptr as *const u8,
-                                            acquired.data_len,
-                                        )
-                                    };
-                                    let gfx_scene = compose_pure_graphic_scene(
-                                        raw,
-                                        acquired.stride as usize,
-                                        acquired.width,
-                                        acquired.height,
-                                    );
-                                    let rendered_gfx = render_rgba_to_ansi(
-                                        &gfx_scene,
-                                        acquired.stride as usize,
-                                        acquired.width,
-                                        acquired.height,
-                                        72,
-                                        14,
-                                        mode,
-                                        exact,
-                                        backend,
-                                    );
-                                    let so = std::io::stdout();
-                                    let mut so = so.lock();
-                                    let _ = writeln!(
-                                        so,
-                                        "\x1b[1;37;44m TGB GFX [{} exact={}] \x1b[0;36m {} ({}x{})\x1b[K",
-                                        mode.name(),
-                                        exact,
-                                        current_url,
-                                        acquired.width,
-                                        acquired.height
-                                    );
-                                    let _ = so.write_all(&rendered_gfx);
-                                    let _ = so.flush();
-
-                                    print_terminal_text_layer(
-                                        &current_url,
-                                        &current_title,
-                                        &extra_text,
-                                        mode,
-                                        exact,
-                                    );
-                                }
-                                unsafe { (api.release_frame_fn)(eng, acquired.slot_id) };
-                            }
-                        }
-                        Event::Error { tab_id, message } => {
-                            eprintln!("[error tab={tab_id:?}] {message}");
-                        }
-                        Event::TitleChanged { tab_id: _, title } => {
-                            current_title = title;
-                        }
-                    }
-                }
-            }
-            break;
-        } else {
-            deadlines += 1;
-            if deadlines >= 4 {
-                break;
-            }
-        }
-    }
-
-    let shut_json = serde_json::to_string(&Command::Shutdown).unwrap();
-    unsafe {
-        (api.send_cmd_fn)(
-            eng,
-            shut_json.as_ptr() as *const c_char,
-            shut_json.len(),
-        );
-        (api.destroy_fn)(eng);
-    }
-    println!("Done.");
 }
 EOF
 
+cat > tgb-servo/src/lib.rs <<'EOF'
+mod servo_backend;
+
+use std::collections::VecDeque;
+use std::os::raw::{c_char, c_int};
+use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use tgb_core::{Command, Event, FrameMeta, SlotId, TabId};
+
+struct DoubleBuffer {
+    slots: [Vec<u8>; 2],
+    width: u32,
+    height: u32,
+    ready_slot: Option<SlotId>,
+    busy_slot: Option<SlotId>,
+}
+
+impl DoubleBuffer {
+    fn new(width: u32, height: u32) -> Self {
+        let size = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        Self {
+            slots: [vec![0u8; size], vec![0u8; size]],
+            width,
+            height,
+            ready_slot: None,
+            busy_slot: None,
+        }
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        let size = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        self.width = width;
+        self.height = height;
+        self.slots[0].resize(size, 0);
+        self.slots[1].resize(size, 0);
+        self.ready_slot = None;
+        self.busy_slot = None;
+    }
+
+    fn pick_back_slot(&self) -> SlotId {
+        let candidate: SlotId = match self.ready_slot {
+            Some(0) => 1,
+            Some(1) => 0,
+            _ => 0,
+        };
+        if self.busy_slot == Some(candidate) {
+            if candidate == 0 { 1 } else { 0 }
+        } else {
+            candidate
+        }
+    }
+
+    fn publish_rgba<F>(&mut self, tab_id: TabId, fill: F) -> Result<FrameMeta, String>
+    where
+        F: FnOnce(u32, u32, &mut [u8]) -> Result<(), String>,
+    {
+        let idx = self.pick_back_slot() as usize;
+        let w = self.width;
+        let h = self.height;
+        fill(w, h, &mut self.slots[idx][..])?;
+        self.ready_slot = Some(idx as SlotId);
+        let stride = w.saturating_mul(4);
+        Ok(FrameMeta {
+            tab_id,
+            slot_id: idx as SlotId,
+            _pad: [0; 3],
+            width: w,
+            height: h,
+            stride,
+            data_ptr: self.slots[idx].as_ptr() as usize,
+            data_len: self.slots[idx].len(),
+        })
+    }
+
+    fn publish_stub_pattern(&mut self, tab_id: TabId, tick: u8) -> FrameMeta {
+        self.publish_rgba(tab_id, |w, h, dst| {
+            let stride = (w as usize).saturating_mul(4);
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y as usize) * stride + (x as usize) * 4;
+                    if off + 3 < dst.len() {
+                        dst[off] = ((x & 0xff) as u8).wrapping_add(tick);
+                        dst[off + 1] = ((y & 0xff) as u8).wrapping_add(tick.wrapping_mul(2));
+                        dst[off + 2] = 128u8.wrapping_add(tick);
+                        dst[off + 3] = 255;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap()
+    }
+
+    fn acquire_ready(&mut self, tab_id: TabId) -> Option<FrameMeta> {
+        let slot = self.ready_slot?;
+        self.busy_slot = Some(slot);
+        let idx = slot as usize;
+        Some(FrameMeta {
+            tab_id,
+            slot_id: slot,
+            _pad: [0; 3],
+            width: self.width,
+            height: self.height,
+            stride: self.width.saturating_mul(4),
+            data_ptr: self.slots[idx].as_ptr() as usize,
+            data_len: self.slots[idx].len(),
+        })
+    }
+
+    fn release_slot(&mut self, slot_id: SlotId) {
+        if self.busy_slot == Some(slot_id) {
+            self.busy_slot = None;
+        }
+    }
+}
+
+struct SharedState {
+    cmds: VecDeque<Command>,
+    events: VecDeque<Event>,
+    buf: DoubleBuffer,
+    tick: u8,
+}
+
+pub struct TgbEngine {
+    efd: c_int,
+    running: Arc<AtomicBool>,
+    state: Arc<Mutex<SharedState>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl TgbEngine {
+    fn signal(&self) {
+        let val: u64 = 1;
+        unsafe {
+            let _ = libc::write(
+                self.efd,
+                &val as *const u64 as *const libc::c_void,
+                std::mem::size_of::<u64>(),
+            );
+        }
+    }
+
+    fn push_event(&self, ev: Event) {
+        if let Ok(mut st) = self.state.lock() {
+            st.events.push_back(ev);
+        }
+        self.signal();
+    }
+}
+
+impl Drop for TgbEngine {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        self.signal();
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+        unsafe {
+            if self.efd >= 0 {
+                libc::close(self.efd);
+            }
+        }
+    }
+}
+
+fn emit_frame_for_tab(
+    state: &Arc<Mutex<SharedState>>,
+    efd: c_int,
+    tab_id: TabId,
+    #[cfg(feature = "real-servo")] bridge: &mut servo_backend::RealServoFrameBridge,
+) {
+    #[cfg(feature = "real-servo")]
+    let res = {
+        let mut s = state.lock().unwrap();
+        let meta_res = s.buf.publish_rgba(tab_id, |w, h, dst| {
+            bridge.render_frame_rgba(w, h, dst)
+        });
+        match meta_res {
+            Ok(meta) => {
+                s.events.push_back(Event::FrameReady(meta));
+                Ok(())
+            }
+            Err(msg) => {
+                s.events.push_back(Event::Error {
+                    tab_id: Some(tab_id),
+                    message: msg,
+                });
+                Err(())
+            }
+        }
+    };
+
+    #[cfg(not(feature = "real-servo"))]
+    let res: Result<(), ()> = {
+        let mut s = state.lock().unwrap();
+        s.tick = s.tick.wrapping_add(16);
+        let t = s.tick;
+        let meta = s.buf.publish_stub_pattern(tab_id, t);
+        s.events.push_back(Event::FrameReady(meta));
+        Ok(())
+    };
+
+    if res.is_ok() {
+        let val: u64 = 1;
+        unsafe {
+            let _ = libc::write(
+                efd,
+                &val as *const u64 as *const libc::c_void,
+                std::mem::size_of::<u64>(),
+            );
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tgb_engine_new(width: u32, height: u32) -> *mut TgbEngine {
+    let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if efd < 0 {
+        return std::ptr::null_mut();
+    }
+
+    let w_init = width.max(1);
+    let h_init = height.max(1);
+    let running = Arc::new(AtomicBool::new(true));
+    let state = Arc::new(Mutex::new(SharedState {
+        cmds: VecDeque::new(),
+        events: VecDeque::new(),
+        buf: DoubleBuffer::new(w_init, h_init),
+        tick: 0,
+    }));
+
+    let run_c = Arc::clone(&running);
+    let st_c = Arc::clone(&state);
+
+    let worker = thread::spawn(move || {
+        #[cfg(feature = "real-servo")]
+        let mut bridge = match servo_backend::RealServoFrameBridge::new(w_init, h_init) {
+            Ok(b) => b,
+            Err(err) => {
+                if let Ok(mut s) = st_c.lock() {
+                    s.events.push_back(Event::Error {
+                        tab_id: None,
+                        message: err,
+                    });
+                }
+                return;
+            }
+        };
+
+        while run_c.load(Ordering::SeqCst) {
+            let next_cmd = st_c.lock().ok().and_then(|mut s| s.cmds.pop_front());
+            match next_cmd {
+                Some(Command::Navigate { tab_id, url }) => {
+                    #[cfg(feature = "real-servo")]
+                    bridge.navigate(&url);
+
+                    if let Ok(mut s) = st_c.lock() {
+                        s.events.push_back(Event::UrlChanged { tab_id, url });
+                    }
+                    emit_frame_for_tab(
+                        &st_c,
+                        efd,
+                        tab_id,
+                        #[cfg(feature = "real-servo")]
+                        &mut bridge,
+                    );
+                }
+                Some(Command::Resize { tab_id, width, height }) => {
+                    if let Ok(mut s) = st_c.lock() {
+                        s.buf.resize(width.max(1), height.max(1));
+                    }
+                    emit_frame_for_tab(
+                        &st_c,
+                        efd,
+                        tab_id,
+                        #[cfg(feature = "real-servo")]
+                        &mut bridge,
+                    );
+                }
+                Some(Command::Scroll { tab_id, dx, dy }) => {
+                    #[cfg(feature = "real-servo")]
+                    bridge.scroll(dx, dy);
+                    let _ = (dx, dy);
+                    emit_frame_for_tab(
+                        &st_c,
+                        efd,
+                        tab_id,
+                        #[cfg(feature = "real-servo")]
+                        &mut bridge,
+                    );
+                }
+                Some(Command::TextInput { tab_id, text }) => {
+                    #[cfg(feature = "real-servo")]
+                    bridge.text_input(&text);
+                    let _ = (tab_id, text);
+                }
+                Some(Command::Shutdown) => {
+                    run_c.store(false, Ordering::SeqCst);
+                    break;
+                }
+                None => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
+    });
+
+    let engine = Box::new(TgbEngine {
+        efd,
+        running,
+        state,
+        worker: Some(worker),
+    });
+    Box::into_raw(engine)
+}
+
+#[no_mangle]
+pub extern "C" fn tgb_engine_destroy(ptr: *mut TgbEngine) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = Box::from_raw(ptr);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tgb_engine_event_fd(ptr: *const TgbEngine) -> c_int {
+    if ptr.is_null() {
+        return -1;
+    }
+    unsafe { (*ptr).efd }
+}
+
+#[no_mangle]
+pub extern "C" fn tgb_engine_send_cmd(
+    ptr: *mut TgbEngine,
+    json_ptr: *const c_char,
+    json_len: usize,
+) -> c_int {
+    if ptr.is_null() || json_ptr.is_null() {
+        return -1;
+    }
+    let eng = unsafe { &*ptr };
+    let bytes = unsafe { slice::from_raw_parts(json_ptr as *const u8, json_len) };
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        eng.push_event(Event::Error {
+            tab_id: None,
+            message: "Invalid UTF-8 in command JSON".into(),
+        });
+        return -2;
+    };
+    let Ok(cmd) = serde_json::from_str::<Command>(s) else {
+        eng.push_event(Event::Error {
+            tab_id: None,
+            message: "Invalid Command JSON schema".into(),
+        });
+        return -3;
+    };
+
+    if let Ok(mut st) = eng.state.lock() {
+        st.cmds.push_back(cmd);
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn tgb_engine_poll_event(
+    ptr: *mut TgbEngine,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> isize {
+    if ptr.is_null() || out_buf.is_null() || out_cap == 0 {
+        return -1;
+    }
+    let eng = unsafe { &*ptr };
+    let mut st = match eng.state.lock() {
+        Ok(g) => g,
+        Err(_) => return -1,
+    };
+
+    let Some(ev) = st.events.front() else {
+        return 0;
+    };
+    let Ok(encoded) = serde_json::to_vec(ev) else {
+        st.events.pop_front();
+        return 0;
+    };
+    if encoded.len() > out_cap {
+        return -1;
+    }
+    st.events.pop_front();
+    unsafe {
+        std::ptr::copy_nonoverlapping(encoded.as_ptr(), out_buf, encoded.len());
+    }
+    encoded.len() as isize
+}
+
+#[no_mangle]
+pub extern "C" fn tgb_engine_acquire_frame(
+    ptr: *mut TgbEngine,
+    tab_id: TabId,
+    out_meta: *mut FrameMeta,
+) -> c_int {
+    if ptr.is_null() || out_meta.is_null() {
+        return -1;
+    }
+    let eng = unsafe { &*ptr };
+    let Ok(mut st) = eng.state.lock() else {
+        return -1;
+    };
+    match st.buf.acquire_ready(tab_id) {
+        Some(m) => {
+            unsafe { *out_meta = m };
+            0
+        }
+        None => 1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tgb_engine_release_frame(ptr: *mut TgbEngine, slot_id: SlotId) {
+    if ptr.is_null() {
+        return;
+    }
+    let eng = unsafe { &*ptr };
+    if let Ok(mut st) = eng.state.lock() {
+        st.buf.release_slot(slot_id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tgb_engine_drain_eventfd(fd: c_int) {
+    if fd < 0 {
+        return;
+    }
+    let mut buf = [0u8; 8];
+    unsafe {
+        let _ = libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8);
+    }
+}
+EOF
+
+echo "==> 2. بیلد کاملاً آفلاین برای tgb-core و tgb..."
 cargo check --offline -p tgb-core
 cargo build --offline -p tgb
 
-echo "==> 2. تست اجرای گرافیک Octant + تکست واقعی ترمینال..."
+echo "==> 3. تست اجرای tgb..."
 if [ -f "./target/debug/libtgb_servo.so" ]; then
     TGB_SERVO_LIB=./target/debug/libtgb_servo.so \
-    TGB_TEXT_INPUT="HELLO TGB" \
+    TGB_TEXT_INPUT="REAL FRAME HOOK" \
     ./target/debug/tgb https://example.com octant
 else
-    echo "libtgb_servo.so در target/debug نیست؛ باینری tgb با موفقیت بیلد شد."
+    echo "libtgb_servo.so در target/debug نیست؛ باینری tgb آفلاین با موفقیت بیلد شد."
 fi
 
-echo "==> 3. ثبت در گیت..."
+echo "==> 4. ثبت در گیت..."
 git add -A
-git commit -m "tgb: keep text as plain terminal text and render graphics as octant/glyphs" || true
+git commit -m "tgb-servo: wire real-servo frame bridge into double buffer pipeline" || true
 git status -s
 

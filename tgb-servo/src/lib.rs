@@ -1,3 +1,5 @@
+mod servo_backend;
+
 use std::collections::VecDeque;
 use std::os::raw::{c_char, c_int};
 use std::slice;
@@ -54,31 +56,45 @@ impl DoubleBuffer {
         }
     }
 
-    fn publish_test_pattern(&mut self, tab_id: TabId, tick: u8) -> FrameMeta {
+    fn publish_rgba<F>(&mut self, tab_id: TabId, fill: F) -> Result<FrameMeta, String>
+    where
+        F: FnOnce(u32, u32, &mut [u8]) -> Result<(), String>,
+    {
         let idx = self.pick_back_slot() as usize;
-        let stride = self.width.saturating_mul(4);
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let off = (y as usize) * (stride as usize) + (x as usize) * 4;
-                if off + 3 < self.slots[idx].len() {
-                    self.slots[idx][off] = ((x & 0xff) as u8).wrapping_add(tick);
-                    self.slots[idx][off + 1] = ((y & 0xff) as u8).wrapping_add(tick.wrapping_mul(2));
-                    self.slots[idx][off + 2] = 128u8.wrapping_add(tick);
-                    self.slots[idx][off + 3] = 255;
-                }
-            }
-        }
+        let w = self.width;
+        let h = self.height;
+        fill(w, h, &mut self.slots[idx][..])?;
         self.ready_slot = Some(idx as SlotId);
-        FrameMeta {
+        let stride = w.saturating_mul(4);
+        Ok(FrameMeta {
             tab_id,
             slot_id: idx as SlotId,
             _pad: [0; 3],
-            width: self.width,
-            height: self.height,
+            width: w,
+            height: h,
             stride,
             data_ptr: self.slots[idx].as_ptr() as usize,
             data_len: self.slots[idx].len(),
-        }
+        })
+    }
+
+    fn publish_stub_pattern(&mut self, tab_id: TabId, tick: u8) -> FrameMeta {
+        self.publish_rgba(tab_id, |w, h, dst| {
+            let stride = (w as usize).saturating_mul(4);
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y as usize) * stride + (x as usize) * 4;
+                    if off + 3 < dst.len() {
+                        dst[off] = ((x & 0xff) as u8).wrapping_add(tick);
+                        dst[off + 1] = ((y & 0xff) as u8).wrapping_add(tick.wrapping_mul(2));
+                        dst[off + 2] = 128u8.wrapping_add(tick);
+                        dst[off + 3] = 255;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap()
     }
 
     fn acquire_ready(&mut self, tab_id: TabId) -> Option<FrameMeta> {
@@ -153,6 +169,55 @@ impl Drop for TgbEngine {
     }
 }
 
+fn emit_frame_for_tab(
+    state: &Arc<Mutex<SharedState>>,
+    efd: c_int,
+    tab_id: TabId,
+    #[cfg(feature = "real-servo")] bridge: &mut servo_backend::RealServoFrameBridge,
+) {
+    #[cfg(feature = "real-servo")]
+    let res = {
+        let mut s = state.lock().unwrap();
+        let meta_res = s.buf.publish_rgba(tab_id, |w, h, dst| {
+            bridge.render_frame_rgba(w, h, dst)
+        });
+        match meta_res {
+            Ok(meta) => {
+                s.events.push_back(Event::FrameReady(meta));
+                Ok(())
+            }
+            Err(msg) => {
+                s.events.push_back(Event::Error {
+                    tab_id: Some(tab_id),
+                    message: msg,
+                });
+                Err(())
+            }
+        }
+    };
+
+    #[cfg(not(feature = "real-servo"))]
+    let res: Result<(), ()> = {
+        let mut s = state.lock().unwrap();
+        s.tick = s.tick.wrapping_add(16);
+        let t = s.tick;
+        let meta = s.buf.publish_stub_pattern(tab_id, t);
+        s.events.push_back(Event::FrameReady(meta));
+        Ok(())
+    };
+
+    if res.is_ok() {
+        let val: u64 = 1;
+        unsafe {
+            let _ = libc::write(
+                efd,
+                &val as *const u64 as *const libc::c_void,
+                std::mem::size_of::<u64>(),
+            );
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn tgb_engine_new(width: u32, height: u32) -> *mut TgbEngine {
     let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
@@ -160,11 +225,13 @@ pub extern "C" fn tgb_engine_new(width: u32, height: u32) -> *mut TgbEngine {
         return std::ptr::null_mut();
     }
 
+    let w_init = width.max(1);
+    let h_init = height.max(1);
     let running = Arc::new(AtomicBool::new(true));
     let state = Arc::new(Mutex::new(SharedState {
         cmds: VecDeque::new(),
         events: VecDeque::new(),
-        buf: DoubleBuffer::new(width.max(1), height.max(1)),
+        buf: DoubleBuffer::new(w_init, h_init),
         tick: 0,
     }));
 
@@ -172,54 +239,73 @@ pub extern "C" fn tgb_engine_new(width: u32, height: u32) -> *mut TgbEngine {
     let st_c = Arc::clone(&state);
 
     let worker = thread::spawn(move || {
+        #[cfg(feature = "real-servo")]
+        let mut bridge = match servo_backend::RealServoFrameBridge::new(w_init, h_init) {
+            Ok(b) => b,
+            Err(err) => {
+                if let Ok(mut s) = st_c.lock() {
+                    s.events.push_back(Event::Error {
+                        tab_id: None,
+                        message: err,
+                    });
+                }
+                return;
+            }
+        };
+
         while run_c.load(Ordering::SeqCst) {
             let next_cmd = st_c.lock().ok().and_then(|mut s| s.cmds.pop_front());
             match next_cmd {
                 Some(Command::Navigate { tab_id, url }) => {
-                    let meta = {
-                        let mut s = st_c.lock().unwrap();
-                        s.tick = s.tick.wrapping_add(16);
-                        let t = s.tick;
-                        s.buf.publish_test_pattern(tab_id, t)
-                    };
+                    #[cfg(feature = "real-servo")]
+                    bridge.navigate(&url);
+
                     if let Ok(mut s) = st_c.lock() {
                         s.events.push_back(Event::UrlChanged { tab_id, url });
-                        s.events.push_back(Event::FrameReady(meta));
                     }
-                    let val: u64 = 1;
-                    unsafe {
-                        let _ = libc::write(
-                            efd,
-                            &val as *const u64 as *const libc::c_void,
-                            std::mem::size_of::<u64>(),
-                        );
-                    }
+                    emit_frame_for_tab(
+                        &st_c,
+                        efd,
+                        tab_id,
+                        #[cfg(feature = "real-servo")]
+                        &mut bridge,
+                    );
                 }
                 Some(Command::Resize { tab_id, width, height }) => {
-                    let meta = {
-                        let mut s = st_c.lock().unwrap();
-                        s.buf.resize(width.max(1), height.max(1));
-                        let t = s.tick;
-                        s.buf.publish_test_pattern(tab_id, t)
-                    };
                     if let Ok(mut s) = st_c.lock() {
-                        s.events.push_back(Event::FrameReady(meta));
+                        s.buf.resize(width.max(1), height.max(1));
                     }
-                    let val: u64 = 1;
-                    unsafe {
-                        let _ = libc::write(
-                            efd,
-                            &val as *const u64 as *const libc::c_void,
-                            std::mem::size_of::<u64>(),
-                        );
-                    }
+                    emit_frame_for_tab(
+                        &st_c,
+                        efd,
+                        tab_id,
+                        #[cfg(feature = "real-servo")]
+                        &mut bridge,
+                    );
+                }
+                Some(Command::Scroll { tab_id, dx, dy }) => {
+                    #[cfg(feature = "real-servo")]
+                    bridge.scroll(dx, dy);
+                    let _ = (dx, dy);
+                    emit_frame_for_tab(
+                        &st_c,
+                        efd,
+                        tab_id,
+                        #[cfg(feature = "real-servo")]
+                        &mut bridge,
+                    );
+                }
+                Some(Command::TextInput { tab_id, text }) => {
+                    #[cfg(feature = "real-servo")]
+                    bridge.text_input(&text);
+                    let _ = (tab_id, text);
                 }
                 Some(Command::Shutdown) => {
                     run_c.store(false, Ordering::SeqCst);
                     break;
                 }
-                Some(_) | None => {
-                    thread::sleep(std::time::Duration::from_millis(25));
+                None => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                 }
             }
         }
