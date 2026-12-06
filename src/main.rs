@@ -523,12 +523,12 @@ fn main() {
             frame_ready.store(true, Ordering::SeqCst);
         }
 
-        // Second-stage settled resize once Termux virtual keyboard animation completes
+        // Second-stage settled resize ONLY if Termux keyboard animation changed dimensions again
         if let Some(deadline) = pending_settled_resize {
             if Instant::now() >= deadline {
                 pending_settled_resize = None;
                 let (sc, sr) = terminal_size();
-                if sc >= 4 && sr >= 2 {
+                if sc >= 4 && sr >= 2 && (sc != cols || sr != rows) {
                     cols = sc;
                     rows = sr;
                     bar_rows = if rows > 4 { 1 } else { 0 };
@@ -541,8 +541,6 @@ fn main() {
                         Point2D::new(0, 0),
                         Size2D::new(width as i32, height as i32),
                     );
-                    cursor_cell.0 = cursor_cell.0.min(cols.saturating_sub(1));
-                    cursor_cell.1 = cursor_cell.1.clamp(bar_rows, rows.saturating_sub(1));
                     tab_mgr.resize_active(view_size);
                     comp.resize(cols, rows);
                     comp.invalidate_full_clear();
@@ -550,6 +548,10 @@ fn main() {
                     need_text_sync = overlay.enabled && (ui_mode != UiMode::MediaPreview && ui_mode != UiMode::ImageAlbum);
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
+                } else {
+                    // Dimensions settled: just request a clean paint + text sync without resetting surface
+                    need_text_sync = overlay.enabled && (ui_mode != UiMode::MediaPreview && ui_mode != UiMode::ImageAlbum);
+                    frame_ready.store(true, Ordering::SeqCst);
                 }
             }
         }
@@ -1465,8 +1467,12 @@ fn main() {
 
                                 try {{ hitEl.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch(_) {{}}
                                 hitEl.dispatchEvent(new MouseEvent('mouseup', opts));
-                                const clickEv = new MouseEvent('click', opts);
-                                const notCanceled = hitEl.dispatchEvent(clickEv);
+                                let notCanceled = true;
+                                if (typeof hitEl.click === 'function') {{
+                                    hitEl.click();
+                                }} else {{
+                                    notCanceled = hitEl.dispatchEvent(new MouseEvent('click', opts));
+                                }}
 
                                 if (linkA && notCanceled && linkA.href) {{
                                     const rawHref = (linkA.getAttribute('href') || '').trim();
@@ -1816,7 +1822,7 @@ fn main() {
             tab_mgr.active_tab().webview.paint();
             let img_opt = tab_mgr.ctx.read_to_image(rect.into());
             if img_opt.is_none() {
-                tab_mgr.resize_active(view_size);
+                // Surface is still painting at the new size; keep retrying paint without resetting ctx
                 frame_ready.store(true, Ordering::SeqCst);
             }
             if let Some(img) = img_opt {
@@ -1827,9 +1833,6 @@ fn main() {
                 comp.draw_rgba_octant(&last_rgba, last_img_w, last_img_h, bar_rows);
                 if overlay.enabled && (ui_mode != UiMode::MediaPreview && ui_mode != UiMode::ImageAlbum) {
                     comp.overlay_text(&overlay.spans);
-                }
-                if (ui_mode == UiMode::Nav || ui_mode == UiMode::Input) && cursor_visible_until.map(|t| Instant::now() < t).unwrap_or(false) {
-                    comp.draw_cursor(cursor_cell.0, cursor_cell.1);
                 }
                 frame_count += 1;
                 should_flush = true;
@@ -1842,9 +1845,6 @@ fn main() {
             comp.draw_rgba_octant(&last_rgba, last_img_w, last_img_h, bar_rows);
             if overlay.enabled && (ui_mode != UiMode::MediaPreview && ui_mode != UiMode::ImageAlbum) {
                 comp.overlay_text(&overlay.spans);
-            }
-            if (ui_mode == UiMode::Nav || ui_mode == UiMode::Input) && cursor_visible_until.map(|t| Instant::now() < t).unwrap_or(false) {
-                comp.draw_cursor(cursor_cell.0, cursor_cell.1);
             }
             should_flush = true;
         }
@@ -1869,9 +1869,6 @@ fn main() {
                         comp.draw_rgba_octant(&last_rgba, last_img_w, last_img_h, bar_rows);
                         if overlay.enabled && (ui_mode != UiMode::MediaPreview && ui_mode != UiMode::ImageAlbum) {
                             comp.overlay_text(&overlay.spans);
-                        }
-                        if (ui_mode == UiMode::Nav || ui_mode == UiMode::Input) && cursor_visible_until.map(|t| Instant::now() < t).unwrap_or(false) {
-                            comp.draw_cursor(cursor_cell.0, cursor_cell.1);
                         }
                         should_flush = true;
                     }
@@ -1922,7 +1919,7 @@ fn main() {
             let cur_url = &tab_mgr.active_tab().url;
             let tab_tag = format!("T{}/{}", tab_mgr.active + 1, tab_mgr.len());
             let wasm_tag = if wasm_srv.is_running() { "WASM:ON" } else { "WASM:OFF" };
-            let txt_tag = if overlay.enabled { "V10-PRO" } else { "PIX" };
+            let txt_tag = if overlay.enabled { "V11-CLEAN" } else { "PIX" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
             let extra = if toast_msg.is_empty() {
                 String::new()

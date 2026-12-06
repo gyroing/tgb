@@ -1,6 +1,7 @@
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use dpi::PhysicalSize;
 use servo::{
     RenderingContext, Servo, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
@@ -30,6 +31,7 @@ pub struct BrowserTab {
     pub zoom: u16,
     pub back_stack: Vec<String>,
     pub forward_stack: Vec<String>,
+    pub nav_grace_until: Instant,
 }
 
 pub struct TabManager {
@@ -115,11 +117,13 @@ impl TabManager {
             zoom: 100,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
+            nav_grace_until: Instant::now() + Duration::from_millis(2000),
         });
         self.active = self.tabs.len() - 1;
         self.sync_active_id();
     }
 
+    /// Navigate IN-PLACE on the active tab's existing WebView (zero stacked/duplicate pages).
     pub fn navigate_active(
         &mut self,
         _servo: &Servo,
@@ -136,16 +140,26 @@ impl TabManager {
         let tab = &mut self.tabs[self.active];
         tab.url = new_url.to_string();
         tab.size = size;
-        tab.webview
-            .evaluate_javascript(format!("window.location.href = '{}';", esc), |_| {});
+        tab.nav_grace_until = Instant::now() + Duration::from_millis(2500);
+        let js = if record_back {
+            format!("window.location.assign('{}');", esc)
+        } else {
+            format!("window.location.replace('{}');", esc)
+        };
+        tab.webview.evaluate_javascript(js, |_| {});
         self.sync_active_id();
     }
 
+    /// Syncs observed URL from page ONLY after navigation grace period expires,
+    /// preventing stale pre-navigation URLs from corrupting Back/Forward stacks.
     pub fn sync_observed_url(&mut self, observed: &str) -> bool {
         if observed.is_empty() || observed == "about:blank" {
             return false;
         }
         let tab = &mut self.tabs[self.active];
+        if Instant::now() < tab.nav_grace_until {
+            return false;
+        }
         if tab.url != observed {
             if !tab.url.is_empty() && tab.url != "about:blank" {
                 if tab.back_stack.last().map(|s| s.as_str()) != Some(tab.url.as_str()) {
@@ -167,8 +181,9 @@ impl TabManager {
             self.navigate_active(servo, &target, size, false);
             true
         } else {
-            self.tabs[self.active]
-                .webview
+            let tab = &mut self.tabs[self.active];
+            tab.nav_grace_until = Instant::now() + Duration::from_millis(1500);
+            tab.webview
                 .evaluate_javascript("window.history.back();".to_string(), |_| {});
             false
         }
@@ -183,16 +198,18 @@ impl TabManager {
             self.navigate_active(servo, &target, size, false);
             true
         } else {
-            self.tabs[self.active]
-                .webview
+            let tab = &mut self.tabs[self.active];
+            tab.nav_grace_until = Instant::now() + Duration::from_millis(1500);
+            tab.webview
                 .evaluate_javascript("window.history.forward();".to_string(), |_| {});
             false
         }
     }
 
     pub fn reload_active(&mut self) {
-        self.tabs[self.active]
-            .webview
+        let tab = &mut self.tabs[self.active];
+        tab.nav_grace_until = Instant::now() + Duration::from_millis(2000);
+        tab.webview
             .evaluate_javascript("window.location.reload();".to_string(), |_| {});
     }
 
