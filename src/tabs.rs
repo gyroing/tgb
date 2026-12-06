@@ -122,36 +122,22 @@ impl TabManager {
 
     pub fn navigate_active(
         &mut self,
-        servo: &Servo,
+        _servo: &Servo,
         new_url: &str,
         size: PhysicalSize<u32>,
         record_back: bool,
-        force_rebuild: bool,
     ) {
-        let tab_id = self.tabs[self.active].id;
         let old_url = self.tabs[self.active].url.clone();
         if record_back && !old_url.is_empty() && old_url != new_url && old_url != "about:blank" {
-            self.tabs[self.active].back_stack.push(old_url.clone());
+            self.tabs[self.active].back_stack.push(old_url);
             self.tabs[self.active].forward_stack.clear();
         }
-
-        let same_live_scheme = !force_rebuild
-            && (old_url.starts_with("http://") || old_url.starts_with("https://"))
-            && (new_url.starts_with("http://") || new_url.starts_with("https://"));
-
-        if same_live_scheme {
-            let esc = new_url.replace('\\', "\\\\").replace('\'', "\\'");
-            self.tabs[self.active]
-                .webview
-                .evaluate_javascript(format!("window.location.assign('{}');", esc), |_| {});
-            self.tabs[self.active].url = new_url.to_string();
-        } else {
-            let webview = self.build_webview(servo, tab_id, new_url, size);
-            let tab = &mut self.tabs[self.active];
-            tab.webview = webview;
-            tab.url = new_url.to_string();
-            tab.size = size;
-        }
+        let esc = new_url.replace('\\', "\\\\").replace('\'', "\\'");
+        let tab = &mut self.tabs[self.active];
+        tab.url = new_url.to_string();
+        tab.size = size;
+        tab.webview
+            .evaluate_javascript(format!("window.location.href = '{}';", esc), |_| {});
         self.sync_active_id();
     }
 
@@ -178,12 +164,12 @@ impl TabManager {
             if !cur.is_empty() && cur != "about:blank" {
                 self.tabs[self.active].forward_stack.push(cur);
             }
-            self.navigate_active(servo, &target, size, false, true);
+            self.navigate_active(servo, &target, size, false);
             true
         } else {
             self.tabs[self.active]
                 .webview
-                .evaluate_javascript("history.back();".to_string(), |_| {});
+                .evaluate_javascript("window.history.back();".to_string(), |_| {});
             false
         }
     }
@@ -194,19 +180,20 @@ impl TabManager {
             if !cur.is_empty() && cur != "about:blank" {
                 self.tabs[self.active].back_stack.push(cur);
             }
-            self.navigate_active(servo, &target, size, false, true);
+            self.navigate_active(servo, &target, size, false);
             true
         } else {
             self.tabs[self.active]
                 .webview
-                .evaluate_javascript("history.forward();".to_string(), |_| {});
+                .evaluate_javascript("window.history.forward();".to_string(), |_| {});
             false
         }
     }
 
-    pub fn reload_active(&mut self, servo: &Servo, size: PhysicalSize<u32>) {
-        let cur = self.tabs[self.active].url.clone();
-        self.navigate_active(servo, &cur, size, false, true);
+    pub fn reload_active(&mut self) {
+        self.tabs[self.active]
+            .webview
+            .evaluate_javascript("window.location.reload();".to_string(), |_| {});
     }
 
     pub fn resize_active(&mut self, size: PhysicalSize<u32>) {
@@ -214,6 +201,7 @@ impl TabManager {
         let tab = &mut self.tabs[self.active];
         tab.webview.resize(size);
         tab.size = size;
+        tab.webview.paint();
         tab.webview.evaluate_javascript(
             "window.dispatchEvent(new Event('resize'));".to_string(),
             |_| {},

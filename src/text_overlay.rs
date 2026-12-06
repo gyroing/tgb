@@ -222,7 +222,7 @@ impl TextOverlay {
             }
             let mut t_idx = 0usize;
             let mut cur_row = blk.r0;
-            let max_lines = (blk.r1.saturating_sub(blk.r0)).max(2) + 8;
+            let max_lines = (blk.r1.saturating_sub(blk.r0)).max(1) + 2;
             let mut lines_placed = 0usize;
 
             while t_idx < blk.tokens.len() && cur_row < total_rows && lines_placed < max_lines {
@@ -501,7 +501,6 @@ pub fn build_extract_js(hide_in_page: bool) -> String {
       for (const ch of node.childNodes) {{
         const part = serializeInline(ch, href);
         if (!part) continue;
-        if (acc && !acc.endsWith(' ') && !part.startsWith(' ')) acc += ' ';
         acc += part;
       }}
       return acc;
@@ -509,7 +508,7 @@ pub fn build_extract_js(hide_in_page: bool) -> String {
 
     function emitRun(container, runNodes) {{
       let encoded = '';
-      let minT = Infinity, maxB = -Infinity;
+      let minL = Infinity, maxR = -Infinity, minT = Infinity, maxB = -Infinity;
       let sampleEl = container;
       const ownA = container.closest ? container.closest('a[href]') : null;
       const baseHref = (ownA && ownA.href) ? ownA.href : '';
@@ -517,12 +516,13 @@ pub fn build_extract_js(hide_in_page: bool) -> String {
       for (const n of runNodes) {{
         const part = serializeInline(n, baseHref);
         if (!part || !part.trim()) continue;
-        if (encoded && !encoded.endsWith(' ') && !part.startsWith(' ')) encoded += ' ';
         encoded += part;
         if (n.nodeType === 1) {{
           sampleEl = n;
           const rr = n.getBoundingClientRect();
-          if (rr.height > 0) {{
+          if (rr.height > 0 && rr.width > 0) {{
+            if (rr.left < minL) minL = rr.left;
+            if (rr.right > maxR) maxR = rr.right;
             if (rr.top < minT) minT = rr.top;
             if (rr.bottom > maxB) maxB = rr.bottom;
           }}
@@ -531,7 +531,9 @@ pub fn build_extract_js(hide_in_page: bool) -> String {
             const rg = document.createRange();
             rg.selectNodeContents(n);
             const rr = rg.getBoundingClientRect();
-            if (rr.height > 0) {{
+            if (rr.height > 0 && rr.width > 0) {{
+              if (rr.left < minL) minL = rr.left;
+              if (rr.right > maxR) maxR = rr.right;
               if (rr.top < minT) minT = rr.top;
               if (rr.bottom > maxB) maxB = rr.bottom;
             }}
@@ -543,8 +545,8 @@ pub fn build_extract_js(hide_in_page: bool) -> String {
       if (!stripped) return;
 
       const cr = container.getBoundingClientRect();
-      const left = Math.max(0, cr.left);
-      const right = Math.min(vw, cr.right);
+      const left = Math.max(0, isFinite(minL) ? Math.max(cr.left, minL) : cr.left);
+      const right = Math.min(vw, isFinite(maxR) ? Math.min(cr.right, maxR + 6) : cr.right);
       const top = isFinite(minT) ? Math.max(cr.top, minT) : cr.top;
       const bottom = isFinite(maxB) ? Math.min(cr.bottom, maxB) : cr.bottom;
       if (right - left < 6 || bottom - top < 2) return;

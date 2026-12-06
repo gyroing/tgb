@@ -43,6 +43,7 @@ enum UiMode {
     UrlBar,
     FindBar,
     MediaPreview,
+    ImageAlbum,
     ModalHistory,
     ModalBookmarks,
     ModalDownloads,
@@ -133,6 +134,45 @@ fn cell_to_css_px(
     (
         px.min(css_w.saturating_sub(1) as usize),
         py.min(css_h.saturating_sub(1) as usize),
+    )
+}
+
+fn build_album_collect_js() -> String {
+    r#"(() => {
+        const urls = [];
+        const seen = new Set();
+        for (const img of document.querySelectorAll('img')) {
+            const src = img.currentSrc || img.src || '';
+            if (!src || src.startsWith('data:image/svg') || seen.has(src)) continue;
+            const r = img.getBoundingClientRect();
+            const w = Math.max(img.naturalWidth || 0, r.width || 0);
+            const h = Math.max(img.naturalHeight || 0, r.height || 0);
+            if (w < 40 || h < 40) continue;
+            seen.add(src);
+            urls.push(src);
+        }
+        return urls.join('\n');
+    })()"#.to_string()
+}
+
+fn build_album_show_js(url: &str) -> String {
+    let esc = js_escape(url);
+    format!(
+        r#"(() => {{
+            let box = document.getElementById('__tgb_media_lightbox');
+            if (!box) {{
+                box = document.createElement('div');
+                box.id = '__tgb_media_lightbox';
+                box.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#000;display:flex;align-items:center;justify-content:center;margin:0;padding:0;overflow:hidden;';
+                document.body.appendChild(box);
+            }}
+            box.innerHTML = '';
+            const im = document.createElement('img');
+            im.src = '{}';
+            im.style.cssText = 'max-width:100vw;max-height:100vh;width:100vw;height:100vh;object-fit:contain;background:#000;';
+            box.appendChild(im);
+        }})()"#,
+        esc
     )
 }
 
@@ -411,6 +451,10 @@ fn main() {
     let mut last_cursor_px: (usize, usize) = (20, 20);
     let mut cursor_cell: (usize, usize) = (cols / 2, bar_rows + view_rows / 2);
     let media_preview_opened = Arc::new(AtomicBool::new(false));
+    let pending_album_list: Arc<Mutex<Option<Vec<String>>>> = Arc::new(Mutex::new(None));
+    let mut album_urls: Vec<String> = Vec::new();
+    let mut album_idx: usize = 0;
+    let mut cursor_visible_until: Option<Instant> = None;
 
     let input_focused = Arc::new(AtomicBool::new(false));
     let focus_changed = Arc::new(AtomicBool::new(false));
@@ -473,7 +517,7 @@ fn main() {
             overlay.spans.clear();
             overlay.links.clear();
             need_redraw_cached = !last_rgba.is_empty();
-            need_text_sync = overlay.enabled && ui_mode != UiMode::MediaPreview;
+            need_text_sync = overlay.enabled && (ui_mode != UiMode::MediaPreview && ui_mode != UiMode::ImageAlbum);
             pending_settled_resize = Some(Instant::now() + Duration::from_millis(200));
             bar_dirty = true;
             frame_ready.store(true, Ordering::SeqCst);
@@ -503,7 +547,7 @@ fn main() {
                     comp.resize(cols, rows);
                     comp.invalidate_full_clear();
                     need_redraw_cached = !last_rgba.is_empty();
-                    need_text_sync = overlay.enabled && ui_mode != UiMode::MediaPreview;
+                    need_text_sync = overlay.enabled && (ui_mode != UiMode::MediaPreview && ui_mode != UiMode::ImageAlbum);
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
@@ -518,6 +562,24 @@ fn main() {
             bar_dirty = true;
         }
 
+        if let Ok(mut g) = pending_album_list.lock() {
+            if let Some(list) = g.take() {
+                if list.is_empty() {
+                    toast_msg = "NO IMAGES FOUND".to_string();
+                    bar_dirty = true;
+                } else {
+                    album_urls = list;
+                    album_idx = 0;
+                    ui_mode = UiMode::ImageAlbum;
+                    let js = build_album_show_js(&album_urls[0]);
+                    tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
+                    comp.invalidate_full_clear();
+                    frame_ready.store(true, Ordering::SeqCst);
+                    bar_dirty = true;
+                }
+            }
+        }
+
         // 2. Drain async results
         if open_upload_req.swap(false, Ordering::SeqCst) {
             ui_mode = UiMode::ModalUpload;
@@ -527,7 +589,7 @@ fn main() {
 
         if let Ok(mut g) = pending_nav_url.lock() {
             if let Some(target_url) = g.take() {
-                tab_mgr.navigate_active(&servo, &target_url, view_size, true, false);
+                tab_mgr.navigate_active(&servo, &target_url, view_size, true);
                 store.record_history(&target_url);
                 last_rgba.clear();
                 overlay.spans.clear();
@@ -727,6 +789,17 @@ fn main() {
                     }
                     bar_dirty = true;
                 }
+                TermEvent::OpenImageAlbum => {
+                    let slot = Arc::clone(&pending_album_list);
+                    tab_mgr.active_tab().webview.evaluate_javascript(build_album_collect_js(), move |res| {
+                        if let Ok(JSValue::String(s)) = res {
+                            let list: Vec<String> = s.lines().filter(|l| !l.trim().is_empty()).map(|l| l.to_string()).collect();
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(list);
+                            }
+                        }
+                    });
+                }
                 TermEvent::OpenHelpHtml => {
                     let help_url = store.ensure_help_html_url();
                     tab_mgr.new_tab(&servo, &help_url, view_size);
@@ -804,7 +877,7 @@ fn main() {
                     bar_dirty = true;
                 }
                 TermEvent::NavReload => {
-                    tab_mgr.reload_active(&servo, view_size);
+                    tab_mgr.reload_active();
                     last_rgba.clear();
                     overlay.spans.clear();
                     comp.invalidate_full_clear();
@@ -1065,7 +1138,7 @@ fn main() {
                     frame_ready.store(true, Ordering::SeqCst);
                 }
                 TermEvent::Escape => {
-                    let was_media = ui_mode == UiMode::MediaPreview;
+                    let was_media = ui_mode == UiMode::MediaPreview || ui_mode == UiMode::ImageAlbum;
                     ui_mode = UiMode::Nav;
                     active_dialog = None;
                     if was_media {
@@ -1173,6 +1246,16 @@ fn main() {
                     }
                 },
                 TermEvent::ArrowLeft => match ui_mode {
+                    UiMode::ImageAlbum => {
+                        if !album_urls.is_empty() {
+                            album_idx = if album_idx == 0 { album_urls.len() - 1 } else { album_idx - 1 };
+                            let js = build_album_show_js(&album_urls[album_idx]);
+                            tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
+                            comp.invalidate_full_clear();
+                            frame_ready.store(true, Ordering::SeqCst);
+                            bar_dirty = true;
+                        }
+                    }
                     UiMode::UrlBar => { url_buf.move_left(); bar_dirty = true; }
                     UiMode::FindBar => { find_buf.move_left(); bar_dirty = true; }
                     UiMode::ModalUpload => { upload_buf.move_left(); bar_dirty = true; }
@@ -1192,6 +1275,16 @@ fn main() {
                     }
                 },
                 TermEvent::ArrowRight => match ui_mode {
+                    UiMode::ImageAlbum => {
+                        if !album_urls.is_empty() {
+                            album_idx = (album_idx + 1) % album_urls.len();
+                            let js = build_album_show_js(&album_urls[album_idx]);
+                            tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
+                            comp.invalidate_full_clear();
+                            frame_ready.store(true, Ordering::SeqCst);
+                            bar_dirty = true;
+                        }
+                    }
                     UiMode::UrlBar => { url_buf.move_right(); bar_dirty = true; }
                     UiMode::FindBar => { find_buf.move_right(); bar_dirty = true; }
                     UiMode::ModalUpload => { upload_buf.move_right(); bar_dirty = true; }
@@ -1277,6 +1370,7 @@ fn main() {
                 TermEvent::RightClick(col, row) => {
                     if row >= bar_rows {
                         cursor_cell = (col.min(cols.saturating_sub(1)), row.min(rows.saturating_sub(1)));
+                        cursor_visible_until = Some(Instant::now() + Duration::from_millis(1500));
                         let (px, py) = cell_to_css_px(col, row, bar_rows, cols, view_rows, width, height);
                         last_cursor_px = (px, py);
                         let js = build_media_lightbox_js(px, py);
@@ -1299,9 +1393,10 @@ fn main() {
                         bar_dirty = true;
                     } else if row >= bar_rows {
                         cursor_cell = (col.min(cols.saturating_sub(1)), row.min(rows.saturating_sub(1)));
-                        if overlay.enabled && ui_mode != UiMode::MediaPreview {
+                        cursor_visible_until = Some(Instant::now() + Duration::from_millis(1500));
+                        if overlay.enabled && (ui_mode != UiMode::MediaPreview && ui_mode != UiMode::ImageAlbum) {
                             if let Some(href) = overlay.link_at(col, row).map(|s| s.to_string()) {
-                                tab_mgr.navigate_active(&servo, &href, view_size, true, false);
+                                tab_mgr.navigate_active(&servo, &href, view_size, true);
                                 store.record_history(&href);
                                 last_rgba.clear();
                                 overlay.spans.clear();
@@ -1421,13 +1516,13 @@ fn main() {
                     }
                 }
                 TermEvent::Enter => match ui_mode {
-                    UiMode::MediaPreview => {}
+                    UiMode::MediaPreview | UiMode::ImageAlbum => {}
                     UiMode::UrlBar => {
                         let target = normalize_url_input(&url_buf.as_string());
                         if target.starts_with("mailto:") || target.starts_with("tel:") {
                             toast_msg = format!("LINK: {}", target);
                         } else if !target.is_empty() {
-                            tab_mgr.navigate_active(&servo, &target, view_size, true, true);
+                            tab_mgr.navigate_active(&servo, &target, view_size, true);
                             store.record_history(&target);
                             last_rgba.clear();
                             overlay.spans.clear();
@@ -1451,7 +1546,7 @@ fn main() {
                     }
                     UiMode::ModalHistory => {
                         if let Some(u) = store.history.get(modal_sel).cloned() {
-                            tab_mgr.navigate_active(&servo, &u, view_size, true, true);
+                            tab_mgr.navigate_active(&servo, &u, view_size, true);
                             last_rgba.clear();
                             overlay.spans.clear();
                             comp.invalidate_full_clear();
@@ -1466,7 +1561,7 @@ fn main() {
                     }
                     UiMode::ModalBookmarks => {
                         if let Some(u) = store.bookmarks.get(modal_sel).cloned() {
-                            tab_mgr.navigate_active(&servo, &u, view_size, true, true);
+                            tab_mgr.navigate_active(&servo, &u, view_size, true);
                             last_rgba.clear();
                             overlay.spans.clear();
                             comp.invalidate_full_clear();
@@ -1719,24 +1814,21 @@ fn main() {
                 need_bridge_apply = false;
             }
             tab_mgr.active_tab().webview.paint();
-            let img_opt = tab_mgr.ctx.read_to_image(rect.into()).or_else(|| {
-                if last_img_w > 0 && last_img_h > 0 {
-                    let fb = Rect::new(Point2D::new(0, 0), Size2D::new(last_img_w as i32, last_img_h as i32));
-                    tab_mgr.ctx.read_to_image(fb.into())
-                } else {
-                    None
-                }
-            });
+            let img_opt = tab_mgr.ctx.read_to_image(rect.into());
+            if img_opt.is_none() {
+                tab_mgr.resize_active(view_size);
+                frame_ready.store(true, Ordering::SeqCst);
+            }
             if let Some(img) = img_opt {
                 last_img_w = img.width() as usize;
                 last_img_h = img.height() as usize;
                 last_rgba.clear();
                 last_rgba.extend_from_slice(img.as_raw());
                 comp.draw_rgba_octant(&last_rgba, last_img_w, last_img_h, bar_rows);
-                if overlay.enabled && ui_mode != UiMode::MediaPreview {
+                if overlay.enabled && (ui_mode != UiMode::MediaPreview && ui_mode != UiMode::ImageAlbum) {
                     comp.overlay_text(&overlay.spans);
                 }
-                if ui_mode == UiMode::Nav || ui_mode == UiMode::Input {
+                if (ui_mode == UiMode::Nav || ui_mode == UiMode::Input) && cursor_visible_until.map(|t| Instant::now() < t).unwrap_or(false) {
                     comp.draw_cursor(cursor_cell.0, cursor_cell.1);
                 }
                 frame_count += 1;
@@ -1748,10 +1840,10 @@ fn main() {
         } else if need_redraw_cached && !last_rgba.is_empty() {
             need_redraw_cached = false;
             comp.draw_rgba_octant(&last_rgba, last_img_w, last_img_h, bar_rows);
-            if overlay.enabled && ui_mode != UiMode::MediaPreview {
+            if overlay.enabled && (ui_mode != UiMode::MediaPreview && ui_mode != UiMode::ImageAlbum) {
                 comp.overlay_text(&overlay.spans);
             }
-            if ui_mode == UiMode::Nav || ui_mode == UiMode::Input {
+            if (ui_mode == UiMode::Nav || ui_mode == UiMode::Input) && cursor_visible_until.map(|t| Instant::now() < t).unwrap_or(false) {
                 comp.draw_cursor(cursor_cell.0, cursor_cell.1);
             }
             should_flush = true;
@@ -1775,10 +1867,10 @@ fn main() {
                     overlay.load_from_wire(&payload, cols, view_rows, bar_rows);
                     if !last_rgba.is_empty() {
                         comp.draw_rgba_octant(&last_rgba, last_img_w, last_img_h, bar_rows);
-                        if overlay.enabled && ui_mode != UiMode::MediaPreview {
+                        if overlay.enabled && (ui_mode != UiMode::MediaPreview && ui_mode != UiMode::ImageAlbum) {
                             comp.overlay_text(&overlay.spans);
                         }
-                        if ui_mode == UiMode::Nav || ui_mode == UiMode::Input {
+                        if (ui_mode == UiMode::Nav || ui_mode == UiMode::Input) && cursor_visible_until.map(|t| Instant::now() < t).unwrap_or(false) {
                             comp.draw_cursor(cursor_cell.0, cursor_cell.1);
                         }
                         should_flush = true;
@@ -1830,7 +1922,7 @@ fn main() {
             let cur_url = &tab_mgr.active_tab().url;
             let tab_tag = format!("T{}/{}", tab_mgr.active + 1, tab_mgr.len());
             let wasm_tag = if wasm_srv.is_running() { "WASM:ON" } else { "WASM:OFF" };
-            let txt_tag = if overlay.enabled { "V09-FIT" } else { "PIX" };
+            let txt_tag = if overlay.enabled { "V10-PRO" } else { "PIX" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
             let extra = if toast_msg.is_empty() {
                 String::new()
@@ -1841,7 +1933,8 @@ fn main() {
             let status = match ui_mode {
                 UiMode::UrlBar => format!(" URL [{lang_tag}]: {}  (Enter:Go Esc:Nav ^Space:Lang)", url_buf.with_cursor_bar()),
                 UiMode::FindBar => format!(" FIND [{lang_tag}]: {}  (Enter:Find Esc:Nav)", find_buf.with_cursor_bar()),
-                UiMode::MediaPreview => format!(" MEDIA FIT-TERMINAL [{cols}x{rows}]  (Press Esc to return to page)"),
+                UiMode::MediaPreview => format!(" MEDIA FIT-TERMINAL [{cols}x{rows}]  (Esc:Return)"),
+                UiMode::ImageAlbum => format!(" ALBUM [{}/{}]  (Left/Right:Next/Prev  Esc:Return)", album_idx + 1, album_urls.len().max(1)),
                 UiMode::Input => format!(" INPUT [{tab_tag}|{lang_tag}|{txt_tag}|{ua_tag}|{wasm_tag}] {fps}fps | {cur_url}{extra}"),
                 _ => format!(" TGB [{tab_tag}|{lang_tag}|{txt_tag}|{ua_tag}|{wasm_tag}] {fps}fps | {cur_url}{extra}"),
             };

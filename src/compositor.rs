@@ -157,11 +157,11 @@ impl HybridCompositor {
         }
         let idx = row * self.cols + col;
         let cur = self.back[idx];
-        let ch = if cur.ch == ' ' { '╋' } else { cur.ch };
+        let inv_bg = (255u8.saturating_sub(cur.bg.0), 255u8.saturating_sub(cur.bg.1), 255u8.saturating_sub(cur.bg.2));
         self.back[idx] = Cell {
-            ch,
-            fg: (0, 0, 0),
-            bg: (255, 215, 0),
+            ch: cur.ch,
+            fg: cur.bg,
+            bg: inv_bg,
         };
     }
 

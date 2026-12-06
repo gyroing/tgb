@@ -58,6 +58,7 @@ pub enum TermEvent {
     TogglePureBlack,    // Alt+Shift+Y
     ToggleUserAgent,    // Alt+Shift+A
     OpenHelpHtml,       // Alt+Shift+F1 / Alt+Shift+?
+    OpenImageAlbum,     // Alt+Shift+I (Fullscreen Image Album with Left/Right arrows)
 }
 
 pub struct TermGuard {
@@ -157,6 +158,7 @@ fn map_alt_shift_codepoint(cp: u32) -> Option<TermEvent> {
         '0' | ')' => Some(TermEvent::ZoomReset),
         'Y' | 'y' => Some(TermEvent::TogglePureBlack),
         'A' | 'a' => Some(TermEvent::ToggleUserAgent),
+        'I' | 'i' => Some(TermEvent::OpenImageAlbum),
         '?' | '/' => Some(TermEvent::OpenHelpHtml),
         _ => None,
     }
