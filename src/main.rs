@@ -42,6 +42,7 @@ enum UiMode {
     Input,
     UrlBar,
     FindBar,
+    MediaPreview,
     ModalHistory,
     ModalBookmarks,
     ModalDownloads,
@@ -106,6 +107,91 @@ fn normalize_url_input(raw: &str) -> String {
     } else {
         format!("https://{}", t)
     }
+}
+
+fn compute_viewport_size(cols: usize, view_rows: usize) -> (u32, u32) {
+    // Responsive CSS viewport proportional to terminal aspect ratio (cell 2:4), always fitting cleanly
+    let css_w = ((cols as u32) * 6).clamp(360, 1280);
+    let dst_w = (cols as u64 * 2).max(1);
+    let dst_h = (view_rows as u64 * 4).max(1);
+    let css_h = ((css_w as u64 * dst_h) / dst_w).clamp(240, 2400) as u32;
+    (css_w, css_h)
+}
+
+fn cell_to_css_px(
+    col: usize,
+    row: usize,
+    bar_rows: usize,
+    cols: usize,
+    view_rows: usize,
+    css_w: u32,
+    css_h: u32,
+) -> (usize, usize) {
+    let vr = row.saturating_sub(bar_rows);
+    let px = ((col as u64 * css_w as u64 + (css_w as u64 / 2)) / (cols as u64).max(1)) as usize;
+    let py = ((vr as u64 * css_h as u64 + (css_h as u64 / 2)) / (view_rows as u64).max(1)) as usize;
+    (
+        px.min(css_w.saturating_sub(1) as usize),
+        py.min(css_h.saturating_sub(1) as usize),
+    )
+}
+
+fn build_media_lightbox_js(px: usize, py: usize) -> String {
+    format!(
+        r#"(() => {{
+            const probes = [[{0},{1}], [{0}-8,{1}], [{0}+8,{1}], [{0},{1}-8], [{0},{1}+8]];
+            let media = null;
+            for (const [qx, qy] of probes) {{
+                const el = document.elementFromPoint(qx, qy);
+                if (!el) continue;
+                const hit = el.closest ? el.closest('img, video, picture, canvas') : null;
+                if (hit) {{
+                    media = hit.tagName === 'PICTURE' ? (hit.querySelector('img') || hit) : hit;
+                    break;
+                }}
+                if (el.querySelector) {{
+                    const inner = el.querySelector('img, video');
+                    if (inner) {{
+                        const r = inner.getBoundingClientRect();
+                        if (qx >= r.left - 12 && qx <= r.right + 12 && qy >= r.top - 12 && qy <= r.bottom + 12) {{
+                            media = inner;
+                            break;
+                        }}
+                    }}
+                }}
+            }}
+            if (!media) {{
+                const el = document.elementFromPoint({0}, {1});
+                if (el) el.dispatchEvent(new MouseEvent('contextmenu', {{bubbles:true, cancelable:true, button:2, clientX:{0}, clientY:{1}}}));
+                return 'CTX';
+            }}
+            const old = document.getElementById('__tgb_media_lightbox');
+            if (old) old.remove();
+            const box = document.createElement('div');
+            box.id = '__tgb_media_lightbox';
+            box.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#000;display:flex;align-items:center;justify-content:center;margin:0;padding:0;overflow:hidden;';
+            if (media.tagName === 'VIDEO') {{
+                window.__tgb_vid_restore = {{ parent: media.parentNode, next: media.nextSibling, css: media.style.cssText }};
+                media.style.cssText = 'max-width:100vw;max-height:100vh;width:100vw;height:100vh;object-fit:contain;background:#000;';
+                box.appendChild(media);
+            }} else if (media.tagName === 'IMG') {{
+                const im = document.createElement('img');
+                im.src = media.currentSrc || media.src;
+                im.style.cssText = 'max-width:100vw;max-height:100vh;width:100vw;height:100vh;object-fit:contain;background:#000;';
+                box.appendChild(im);
+            }} else if (media.tagName === 'CANVAS') {{
+                try {{
+                    const im = document.createElement('img');
+                    im.src = media.toDataURL('image/png');
+                    im.style.cssText = 'max-width:100vw;max-height:100vh;width:100vw;height:100vh;object-fit:contain;background:#000;';
+                    box.appendChild(im);
+                }} catch (_) {{ return 'CTX'; }}
+            }}
+            document.body.appendChild(box);
+            return 'MEDIA';
+        }})()"#,
+        px, py
+    )
 }
 
 fn guess_mime_from_path(path: &Path) -> &'static str {
@@ -173,7 +259,10 @@ fn smart_scroll_edge_js(to_bottom: bool) -> String {
     )
 }
 
-/// Non-destructive page bridge: ZERO color or background overrides!
+/// Non-destructive page bridge:
+/// - ZERO color or background overrides (keeps 100% original site colors!)
+/// - Strong cosmetic + MutationObserver AdBlocker (global & Iranian ad networks, banners, sticky ads)
+/// - Prevents horizontal overflow so page fits terminal width cleanly
 fn install_page_bridge(webview: &WebView, mobile_ua: bool) {
     let ua_str = if mobile_ua {
         "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -185,6 +274,26 @@ fn install_page_bridge(webview: &WebView, mobile_ua: bool) {
             try {{
                 Object.defineProperty(navigator, 'userAgent', {{ get: () => '{ua_str}', configurable: true }});
             }} catch (_) {{}}
+
+            // Fit page width to viewport + Strong AdBlocker CSS (no color changes!)
+            if (!document.getElementById('__tgb_adblock_fit') && document.head) {{
+                const st = document.createElement('style');
+                st.id = '__tgb_adblock_fit';
+                st.textContent = `
+                  html, body {{ max-width: 100vw !important; overflow-x: hidden !important; }}
+                  ins.adsbygoogle, [id^="google_ads"], [id*="div-gpt-ad"], [class*="adsbygoogle"],
+                  [class*="ad-banner"], [class*="ad_banner"], [class*="ad-container"], [class*="ad-slot"],
+                  [class*="sponsored-"], [data-ad], [data-ad-slot], [aria-label*="advertisement" i],
+                  iframe[src*="doubleclick"], iframe[src*="googlesyndication"], iframe[src*="taboola"],
+                  iframe[src*="outbrain"], iframe[src*="yektanet"], iframe[src*="sabavision"],
+                  iframe[src*="mediaad"], iframe[src*="kaprila"], [id*="yektanet"], [class*="yektanet"],
+                  [id*="sabavision"], [class*="sabavision"], [id*="mediaad"], [class*="mediaad"],
+                  [id*="taboola"], [class*="taboola"], [class*="outbrain"] {{
+                    display: none !important; visibility: hidden !important; height: 0 !important; width: 0 !important;
+                  }}
+                `;
+                document.head.appendChild(st);
+            }}
 
             if (!window.__tgb_bridge_installed) {{
                 window.__tgb_bridge_installed = true;
@@ -260,8 +369,7 @@ fn main() {
     let (mut cols, mut rows) = terminal_size();
     let mut bar_rows = if rows > 4 { 1 } else { 0 };
     let mut view_rows = rows.saturating_sub(bar_rows).max(1);
-    let mut width = (cols * 2) as u32;
-    let mut height = (view_rows * 4) as u32;
+    let (mut width, mut height) = compute_viewport_size(cols, view_rows);
     let mut view_size = PhysicalSize::new(width, height);
 
     let rendering_context = Rc::new(
@@ -301,6 +409,8 @@ fn main() {
     let mut modal_sel: usize = 0;
     let mut toast_msg = String::new();
     let mut last_cursor_px: (usize, usize) = (20, 20);
+    let mut cursor_cell: (usize, usize) = (cols / 2, bar_rows + view_rows / 2);
+    let media_preview_opened = Arc::new(AtomicBool::new(false));
 
     let input_focused = Arc::new(AtomicBool::new(false));
     let focus_changed = Arc::new(AtomicBool::new(false));
@@ -347,28 +457,29 @@ fn main() {
             rows = new_rows;
             bar_rows = if rows > 4 { 1 } else { 0 };
             view_rows = rows.saturating_sub(bar_rows).max(1);
-            width = (cols * 2) as u32;
-            height = (view_rows * 4) as u32;
+            let (nw, nh) = compute_viewport_size(cols, view_rows);
+            width = nw;
+            height = nh;
             view_size = PhysicalSize::new(width, height);
             rect = Rect::new(
                 Point2D::new(0, 0),
                 Size2D::new(width as i32, height as i32),
             );
+            cursor_cell.0 = cursor_cell.0.min(cols.saturating_sub(1));
+            cursor_cell.1 = cursor_cell.1.clamp(bar_rows, rows.saturating_sub(1));
             tab_mgr.resize_active(view_size);
             comp.resize(cols, rows);
             comp.invalidate_full_clear();
-            comp.clear_viewport(bar_rows);
-            last_rgba.clear();
-            last_img_w = 0;
-            last_img_h = 0;
             overlay.spans.clear();
-            need_text_sync = overlay.enabled;
-            pending_settled_resize = Some(Instant::now() + Duration::from_millis(120));
+            overlay.links.clear();
+            need_redraw_cached = !last_rgba.is_empty();
+            need_text_sync = overlay.enabled && ui_mode != UiMode::MediaPreview;
+            pending_settled_resize = Some(Instant::now() + Duration::from_millis(200));
             bar_dirty = true;
             frame_ready.store(true, Ordering::SeqCst);
         }
 
-        // Second-stage settled resize once Termux virtual keyboard animation finishes
+        // Second-stage settled resize once Termux virtual keyboard animation completes
         if let Some(deadline) = pending_settled_resize {
             if Instant::now() >= deadline {
                 pending_settled_resize = None;
@@ -378,21 +489,33 @@ fn main() {
                     rows = sr;
                     bar_rows = if rows > 4 { 1 } else { 0 };
                     view_rows = rows.saturating_sub(bar_rows).max(1);
-                    width = (cols * 2) as u32;
-                    height = (view_rows * 4) as u32;
+                    let (nw, nh) = compute_viewport_size(cols, view_rows);
+                    width = nw;
+                    height = nh;
                     view_size = PhysicalSize::new(width, height);
                     rect = Rect::new(
                         Point2D::new(0, 0),
                         Size2D::new(width as i32, height as i32),
                     );
+                    cursor_cell.0 = cursor_cell.0.min(cols.saturating_sub(1));
+                    cursor_cell.1 = cursor_cell.1.clamp(bar_rows, rows.saturating_sub(1));
                     tab_mgr.resize_active(view_size);
                     comp.resize(cols, rows);
                     comp.invalidate_full_clear();
-                    need_text_sync = overlay.enabled;
+                    need_redraw_cached = !last_rgba.is_empty();
+                    need_text_sync = overlay.enabled && ui_mode != UiMode::MediaPreview;
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
             }
+        }
+
+        if media_preview_opened.swap(false, Ordering::SeqCst) {
+            ui_mode = UiMode::MediaPreview;
+            comp.invalidate_full_clear();
+            toast_msg = "MEDIA FIT (Esc:Back)".to_string();
+            frame_ready.store(true, Ordering::SeqCst);
+            bar_dirty = true;
         }
 
         // 2. Drain async results
@@ -930,25 +1053,49 @@ fn main() {
                 }
                 TermEvent::ContextMenu => {
                     let (px, py) = last_cursor_px;
-                    let js = format!(
-                        r#"(() => {{
-                            const el = document.elementFromPoint({0}, {1});
-                            if (el) el.dispatchEvent(new MouseEvent('contextmenu', {{bubbles:true, cancelable:true, button:2, clientX:{0}, clientY:{1}}}));
-                        }})()"#,
-                        px, py
-                    );
-                    tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
+                    let js = build_media_lightbox_js(px, py);
+                    let mp = Arc::clone(&media_preview_opened);
+                    tab_mgr.active_tab().webview.evaluate_javascript(js, move |res| {
+                        if let Ok(JSValue::String(ref s)) = res {
+                            if s == "MEDIA" {
+                                mp.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    });
                     frame_ready.store(true, Ordering::SeqCst);
                 }
                 TermEvent::Escape => {
+                    let was_media = ui_mode == UiMode::MediaPreview;
                     ui_mode = UiMode::Nav;
                     active_dialog = None;
-                    tab_mgr.active_tab().webview.evaluate_javascript(
-                        "if(document.activeElement) document.activeElement.blur();".to_string(),
-                        |_| {},
-                    );
-                    need_redraw_cached = true;
-                    comp.invalidate();
+                    if was_media {
+                        let close_js = r#"(() => {
+                            const box = document.getElementById('__tgb_media_lightbox');
+                            if (window.__tgb_vid_restore && box) {
+                                const v = box.querySelector('video');
+                                const r = window.__tgb_vid_restore;
+                                if (v && r.parent) {
+                                    v.style.cssText = r.css || '';
+                                    if (r.next && r.next.parentNode === r.parent) r.parent.insertBefore(v, r.next);
+                                    else r.parent.appendChild(v);
+                                }
+                                window.__tgb_vid_restore = null;
+                            }
+                            if (box) box.remove();
+                        })()"#.to_string();
+                        tab_mgr.active_tab().webview.evaluate_javascript(close_js, |_| {});
+                        toast_msg.clear();
+                        comp.invalidate_full_clear();
+                        need_text_sync = overlay.enabled;
+                        frame_ready.store(true, Ordering::SeqCst);
+                    } else {
+                        tab_mgr.active_tab().webview.evaluate_javascript(
+                            "if(document.activeElement) document.activeElement.blur();".to_string(),
+                            |_| {},
+                        );
+                        need_redraw_cached = true;
+                        comp.invalidate();
+                    }
                     bar_dirty = true;
                 }
                 TermEvent::TabKey => {
@@ -1129,14 +1276,19 @@ fn main() {
                 },
                 TermEvent::RightClick(col, row) => {
                     if row >= bar_rows {
-                        let px = col * 2 + 1;
-                        let py = (row - bar_rows) * 4 + 2;
+                        cursor_cell = (col.min(cols.saturating_sub(1)), row.min(rows.saturating_sub(1)));
+                        let (px, py) = cell_to_css_px(col, row, bar_rows, cols, view_rows, width, height);
                         last_cursor_px = (px, py);
-                        let js = format!(
-                            "const el=document.elementFromPoint({0},{1}); if(el) el.dispatchEvent(new MouseEvent('contextmenu',{{bubbles:true,cancelable:true,button:2,clientX:{0},clientY:{1}}}));",
-                            px, py
-                        );
-                        tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
+                        let js = build_media_lightbox_js(px, py);
+                        let mp = Arc::clone(&media_preview_opened);
+                        tab_mgr.active_tab().webview.evaluate_javascript(js, move |res| {
+                            if let Ok(JSValue::String(ref s)) = res {
+                                if s == "MEDIA" {
+                                    mp.store(true, Ordering::SeqCst);
+                                }
+                            }
+                        });
+                        need_redraw_cached = !last_rgba.is_empty();
                         frame_ready.store(true, Ordering::SeqCst);
                     }
                 }
@@ -1146,9 +1298,25 @@ fn main() {
                         url_buf.set(&tab_mgr.active_tab().url);
                         bar_dirty = true;
                     } else if row >= bar_rows {
-                        let px = col * 2 + 1;
-                        let py = (row - bar_rows) * 4 + 2;
+                        cursor_cell = (col.min(cols.saturating_sub(1)), row.min(rows.saturating_sub(1)));
+                        if overlay.enabled && ui_mode != UiMode::MediaPreview {
+                            if let Some(href) = overlay.link_at(col, row).map(|s| s.to_string()) {
+                                tab_mgr.navigate_active(&servo, &href, view_size, true, false);
+                                store.record_history(&href);
+                                last_rgba.clear();
+                                overlay.spans.clear();
+                                overlay.links.clear();
+                                comp.invalidate_full_clear();
+                                need_bridge_apply = true;
+                                need_text_sync = overlay.enabled;
+                                frame_ready.store(true, Ordering::SeqCst);
+                                bar_dirty = true;
+                                continue;
+                            }
+                        }
+                        let (px, py) = cell_to_css_px(col, row, bar_rows, cols, view_rows, width, height);
                         last_cursor_px = (px, py);
+                        need_redraw_cached = !last_rgba.is_empty();
                         let js = format!(
                             r#"(() => {{
                                 function deepEl(x, y) {{
@@ -1550,14 +1718,25 @@ fn main() {
                 need_bridge_apply = false;
             }
             tab_mgr.active_tab().webview.paint();
-            if let Some(img) = tab_mgr.ctx.read_to_image(rect.into()) {
+            let img_opt = tab_mgr.ctx.read_to_image(rect.into()).or_else(|| {
+                if last_img_w > 0 && last_img_h > 0 {
+                    let fb = Rect::new(Point2D::new(0, 0), Size2D::new(last_img_w as i32, last_img_h as i32));
+                    tab_mgr.ctx.read_to_image(fb.into())
+                } else {
+                    None
+                }
+            });
+            if let Some(img) = img_opt {
                 last_img_w = img.width() as usize;
                 last_img_h = img.height() as usize;
                 last_rgba.clear();
                 last_rgba.extend_from_slice(img.as_raw());
                 comp.draw_rgba_octant(&last_rgba, last_img_w, last_img_h, bar_rows);
-                if overlay.enabled {
+                if overlay.enabled && ui_mode != UiMode::MediaPreview {
                     comp.overlay_text(&overlay.spans);
+                }
+                if ui_mode == UiMode::Nav || ui_mode == UiMode::Input {
+                    comp.draw_cursor(cursor_cell.0, cursor_cell.1);
                 }
                 frame_count += 1;
                 should_flush = true;
@@ -1568,8 +1747,11 @@ fn main() {
         } else if need_redraw_cached && !last_rgba.is_empty() {
             need_redraw_cached = false;
             comp.draw_rgba_octant(&last_rgba, last_img_w, last_img_h, bar_rows);
-            if overlay.enabled {
+            if overlay.enabled && ui_mode != UiMode::MediaPreview {
                 comp.overlay_text(&overlay.spans);
+            }
+            if ui_mode == UiMode::Nav || ui_mode == UiMode::Input {
+                comp.draw_cursor(cursor_cell.0, cursor_cell.1);
             }
             should_flush = true;
         }
@@ -1589,11 +1771,14 @@ fn main() {
         if text_ready.swap(false, Ordering::SeqCst) {
             if let Ok(mut guard) = pending_text.lock() {
                 if let Some(payload) = guard.take() {
-                    overlay.load_from_wire(&payload, bar_rows);
+                    overlay.load_from_wire(&payload, cols, view_rows, bar_rows);
                     if !last_rgba.is_empty() {
                         comp.draw_rgba_octant(&last_rgba, last_img_w, last_img_h, bar_rows);
-                        if overlay.enabled {
+                        if overlay.enabled && ui_mode != UiMode::MediaPreview {
                             comp.overlay_text(&overlay.spans);
+                        }
+                        if ui_mode == UiMode::Nav || ui_mode == UiMode::Input {
+                            comp.draw_cursor(cursor_cell.0, cursor_cell.1);
                         }
                         should_flush = true;
                     }
@@ -1644,7 +1829,7 @@ fn main() {
             let cur_url = &tab_mgr.active_tab().url;
             let tab_tag = format!("T{}/{}", tab_mgr.active + 1, tab_mgr.len());
             let wasm_tag = if wasm_srv.is_running() { "WASM:ON" } else { "WASM:OFF" };
-            let txt_tag = if overlay.enabled { "FA-TXT" } else { "PIX" };
+            let txt_tag = if overlay.enabled { "V09-FIT" } else { "PIX" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
             let extra = if toast_msg.is_empty() {
                 String::new()
@@ -1655,6 +1840,7 @@ fn main() {
             let status = match ui_mode {
                 UiMode::UrlBar => format!(" URL [{lang_tag}]: {}  (Enter:Go Esc:Nav ^Space:Lang)", url_buf.with_cursor_bar()),
                 UiMode::FindBar => format!(" FIND [{lang_tag}]: {}  (Enter:Find Esc:Nav)", find_buf.with_cursor_bar()),
+                UiMode::MediaPreview => format!(" MEDIA FIT-TERMINAL [{cols}x{rows}]  (Press Esc to return to page)"),
                 UiMode::Input => format!(" INPUT [{tab_tag}|{lang_tag}|{txt_tag}|{ua_tag}|{wasm_tag}] {fps}fps | {cur_url}{extra}"),
                 _ => format!(" TGB [{tab_tag}|{lang_tag}|{txt_tag}|{ua_tag}|{wasm_tag}] {fps}fps | {cur_url}{extra}"),
             };

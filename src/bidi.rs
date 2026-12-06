@@ -1,4 +1,5 @@
 /// Pure-Rust Persian/Arabic contextual shaper + BiDi visual reorderer for terminal UTF-8 cells.
+/// Preserves LTR order for Persian/Arabic/ASCII numbers and clean spacing between mixed RTL/LTR runs.
 
 #[derive(Clone, Copy)]
 struct Forms {
@@ -64,7 +65,15 @@ fn is_arabic_letter(ch: char) -> bool {
     forms_of(ch).is_some()
 }
 
+fn is_rtl_digit(ch: char) -> bool {
+    let c = ch as u32;
+    (0x0660..=0x0669).contains(&c) || (0x06F0..=0x06F9).contains(&c)
+}
+
 pub fn is_rtl_char(ch: char) -> bool {
+    if is_rtl_digit(ch) {
+        return false;
+    }
     let c = ch as u32;
     (0x0590..=0x08FF).contains(&c)
         || (0xFB50..=0xFDFF).contains(&c)
@@ -149,31 +158,62 @@ pub fn to_visual_terminal(input: &str, base_rtl: bool) -> String {
 
     let shaped = shape_arabic(input);
 
+    // Split into strong directional runs, isolating boundary spaces cleanly so mixed RTL/LTR never drops or doubles spaces
     let mut runs: Vec<(bool, String)> = Vec::new();
     let mut cur_rtl = base_rtl;
     let mut cur = String::new();
+    let mut pending_neutral = String::new();
 
     for ch in shaped.chars() {
-        let char_rtl = if is_rtl_char(ch) {
+        let strong = if is_rtl_char(ch) {
             Some(true)
-        } else if ch.is_ascii_alphanumeric() {
+        } else if ch.is_ascii_alphanumeric() || is_rtl_digit(ch) {
             Some(false)
         } else {
             None
         };
 
-        if let Some(dir) = char_rtl {
-            if cur.is_empty() {
-                cur_rtl = dir;
-            } else if dir != cur_rtl {
-                runs.push((cur_rtl, std::mem::take(&mut cur)));
-                cur_rtl = dir;
+        match strong {
+            None => {
+                pending_neutral.push(ch);
+            }
+            Some(dir) => {
+                if cur.is_empty() {
+                    cur_rtl = dir;
+                    if !pending_neutral.is_empty() {
+                        if dir == base_rtl {
+                            cur.push_str(&pending_neutral);
+                        } else {
+                            runs.push((base_rtl, std::mem::take(&mut pending_neutral)));
+                        }
+                        pending_neutral.clear();
+                    }
+                    cur.push(ch);
+                } else if dir == cur_rtl {
+                    cur.push_str(&pending_neutral);
+                    pending_neutral.clear();
+                    cur.push(ch);
+                } else {
+                    runs.push((cur_rtl, std::mem::take(&mut cur)));
+                    if !pending_neutral.is_empty() {
+                        runs.push((base_rtl, std::mem::take(&mut pending_neutral)));
+                    }
+                    cur_rtl = dir;
+                    cur.push(ch);
+                }
             }
         }
-        cur.push(ch);
     }
+
     if !cur.is_empty() {
+        if cur_rtl == base_rtl {
+            cur.push_str(&pending_neutral);
+            pending_neutral.clear();
+        }
         runs.push((cur_rtl, cur));
+    }
+    if !pending_neutral.is_empty() {
+        runs.push((base_rtl, pending_neutral));
     }
 
     if base_rtl {

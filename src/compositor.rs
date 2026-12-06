@@ -87,13 +87,21 @@ impl HybridCompositor {
         }
     }
 
+    /// Fit-to-Terminal RGBA Octant Scaler: scales ANY rendered buffer to 100% of (cols x avail_rows).
     pub fn draw_rgba_octant(&mut self, rgba: &[u8], width: usize, height: usize, row_offset: usize) {
         self.clear_viewport(row_offset);
-        let cols = (width / 2).min(self.cols);
+        if width == 0 || height == 0 || rgba.is_empty() {
+            return;
+        }
+        let cols = self.cols;
         let avail_rows = self.rows.saturating_sub(row_offset);
-        let rows = (height / 4).min(avail_rows);
+        if cols == 0 || avail_rows == 0 {
+            return;
+        }
+        let dst_w = (cols * 2).max(1);
+        let dst_h = (avail_rows * 4).max(1);
 
-        for row in 0..rows {
+        for row in 0..avail_rows {
             let dst_row = row + row_offset;
             for col in 0..cols {
                 let mut block = [[0u8; 3]; 8];
@@ -105,10 +113,13 @@ impl HybridCompositor {
                 let mut max_b = 0u8;
 
                 for dy in 0..4 {
+                    let sy = (((row * 4 + dy) as u64 * height as u64) / dst_h as u64)
+                        .min((height - 1) as u64) as usize;
+                    let row_off = sy * width;
                     for dx in 0..2 {
-                        let px = col * 2 + dx;
-                        let py = row * 4 + dy;
-                        let idx = (py * width + px) * 4;
+                        let sx = (((col * 2 + dx) as u64 * width as u64) / dst_w as u64)
+                            .min((width - 1) as u64) as usize;
+                        let idx = (row_off + sx) * 4;
                         if idx + 2 < rgba.len() {
                             let r = rgba[idx];
                             let g = rgba[idx + 1];
@@ -138,6 +149,20 @@ impl HybridCompositor {
                 }
             }
         }
+    }
+
+    pub fn draw_cursor(&mut self, col: usize, row: usize) {
+        if row >= self.rows || col >= self.cols {
+            return;
+        }
+        let idx = row * self.cols + col;
+        let cur = self.back[idx];
+        let ch = if cur.ch == ' ' { '╋' } else { cur.ch };
+        self.back[idx] = Cell {
+            ch,
+            fg: (0, 0, 0),
+            bg: (255, 215, 0),
+        };
     }
 
     pub fn overlay_text(&mut self, spans: &[TextSpan]) {
