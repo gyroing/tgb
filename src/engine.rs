@@ -22,10 +22,12 @@ pub fn viewport_for_term(
     zoom_pct: u16,
 ) -> PhysicalSize<u32> {
     let z = (zoom_pct as u64).clamp(50, 250);
+    // Mobile mode ALWAYS stays in true phone CSS width (390px at 100% zoom) so @media mobile layouts
+    // trigger even when Termux font is shrunk to 100+ cols, giving razor-sharp 1:2 subpixel density!
     let base_w: u64 = if mobile {
-        ((cols as u64) * 8).clamp(320, 1280)
+        390
     } else {
-        ((cols as u64) * 14).clamp(980, 1600)
+        ((cols as u64) * 12).clamp(1024, 1600)
     };
     let css_w = ((base_w * 100) / z).clamp(240, 1920);
     let sub_w = (cols as u64 * 2).max(1);

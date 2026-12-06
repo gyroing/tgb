@@ -167,7 +167,11 @@ impl HybridCompositor {
                     }
                 }
 
-                if (max_r - min_r) <= 4 && (max_g - min_g) <= 4 && (max_b - min_b) <= 4 {
+                let dr = (max_r - min_r) as u32;
+                let dg = (max_g - min_g) as u32;
+                let db = (max_b - min_b) as u32;
+                // Default exact-36 threshold: flat regions emit solid space; detailed cells run 127-step exact octant clustering!
+                if dr * dr + dg * dg + db * db <= 36 {
                     let bg = (block[0][0], block[0][1], block[0][2]);
                     self.back[row_cell_base + col] = Cell {
                         ch: ' ',
@@ -176,7 +180,7 @@ impl HybridCompositor {
                         rtl_guard: false,
                     };
                 } else {
-                    let (mask, fg, bg) = render::cluster_octant_fast(&block);
+                    let (mask, fg, bg) = render::cluster_octant_exact(&block);
                     let ch = char::from_u32(render::mask_to_octant(mask)).unwrap_or(' ');
                     self.back[row_cell_base + col] = Cell {
                         ch,

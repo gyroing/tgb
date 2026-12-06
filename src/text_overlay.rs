@@ -131,8 +131,8 @@ impl TextOverlay {
                     x1.parse::<usize>(),
                     y1.parse::<usize>(),
                 ) {
-                    let c0 = pm_to_grid(x0, cols);
-                    let c1 = pm_to_grid(x1, cols).min(cols);
+                    let c0 = pm_to_grid(x0, cols).saturating_sub(1);
+                    let c1 = (pm_to_grid(x1, cols) + 1).min(cols);
                     let r0 = row_offset + pm_to_grid(y0, view_rows);
                     let r1 = (row_offset + pm_to_grid(y1, view_rows)).min(total_rows);
                     if c1 > c0 && r1 > r0 {
@@ -255,7 +255,7 @@ impl TextOverlay {
             }
             let mut cur_row = blk.r0;
             let nominal_h = (blk.r1.saturating_sub(blk.r0)).max(1);
-            let max_rows = (nominal_h + 6).min(total_rows.saturating_sub(blk.r0));
+            let max_rows = (nominal_h + 1).min(total_rows.saturating_sub(blk.r0));
             let mut placed_rows = 0usize;
 
             for para in &blk.paragraphs {
@@ -518,7 +518,7 @@ pub fn build_extract_js(txt_mode: bool) -> String {
   if (!st && document.head) {{
     st = document.createElement('style');
     st.id = '__tgb_txt_style';
-    st.textContent = `* {{ color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }}`;
+    st.textContent = `*, *::before, *::after, ::placeholder {{ color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }} svg text, svg tspan {{ fill: transparent !important; }}`;
     document.head.appendChild(st);
   }}
   if (st) st.disabled = true;

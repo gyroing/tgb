@@ -890,7 +890,7 @@ fn main() {
                     mobile_ua = !mobile_ua;
                     view_size = viewport_for_term(cols, view_rows, mobile_ua, engine.active_tab().zoom);
                     layout_epoch.fetch_add(1, Ordering::SeqCst);
-                    install_page_bridge(&engine.active_tab().webview, mobile_ua);
+                    install_page_bridge(&engine.active_tab().webview, mobile_ua, overlay.enabled);
                     last_rgba.clear();
                     overlay.spans.clear();
                     overlay.links.clear();
@@ -1792,7 +1792,7 @@ fn main() {
                                     move |_| { fr.store(true, Ordering::SeqCst); },
                                 );
                                 need_text_sync = false;
-                                delayed_repaint_at = Some(Instant::now() + Duration::from_millis(140));
+                                delayed_repaint_at = Some(Instant::now() + Duration::from_millis(65));
                             } else {
                                 // PIX -> TXT: immediately sync DOM text (injecting transparent-text CSS) AND repaint clean bg!
                                 let ep = layout_epoch.load(Ordering::SeqCst);
@@ -1811,6 +1811,7 @@ fn main() {
                                 need_text_sync = false;
                                 delayed_repaint_at = Some(Instant::now() + Duration::from_millis(160));
                             }
+                            last_render_flush = Instant::now() - Duration::from_secs(1);
                             frame_ready.store(true, Ordering::SeqCst);
                             bar_dirty = true;
                         }
@@ -1962,7 +1963,7 @@ fn main() {
                 last_render_flush = Instant::now();
 
                 if need_bridge_apply {
-                    install_page_bridge(&engine.active_tab().webview, mobile_ua);
+                    install_page_bridge(&engine.active_tab().webview, mobile_ua, overlay.enabled);
                     need_bridge_apply = false;
                 }
 
@@ -2084,7 +2085,7 @@ fn main() {
             let cur_url = &engine.active_tab().url;
             let tab_tag = format!("T{}/{}", engine.active + 1, engine.len());
             let wasm_tag = if wasm_srv.is_running() { "WASM" } else { "OFF" };
-            let mode_tag = if overlay.enabled { "V50-TXT" } else { "V50-PIX" };
+            let mode_tag = if overlay.enabled { "V51-TXT" } else { "V51-PIX" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
             let z = engine.active_tab().zoom;
             let z_tag = if z != 100 { format!("|{}%", z) } else { String::new() };

@@ -18,7 +18,8 @@ pub fn js_escape(s: &str) -> String {
 /// - ZERO color/background modifications (preserves 100% original site colors)
 /// - Blocks unsolicited popup tabs (`window.open` no longer spawns spurious tabs!)
 /// - Mobile-ready viewport meta + responsive media max-width + strong cosmetic AdBlocker
-pub fn install_page_bridge(webview: &WebView, mobile_ua: bool) {
+pub fn install_page_bridge(webview: &WebView, mobile_ua: bool, txt_mode: bool) {
+    let txt_flag = if txt_mode { "true" } else { "false" };
     let ua_str = if mobile_ua {
         "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     } else {
@@ -58,7 +59,27 @@ pub fn install_page_bridge(webview: &WebView, mobile_ua: bool) {
                 document.head.appendChild(st);
             }}
 
-            // Help HTML5 videos preload & play inline
+            // Shim HTMLMediaElement.canPlayType so sites expose <video>/<source> instead of "browser not supported"
+            try {{
+                if (typeof HTMLMediaElement !== 'undefined' && !HTMLMediaElement.prototype.__tgb_patched) {{
+                    HTMLMediaElement.prototype.__tgb_patched = true;
+                    const origCanPlay = HTMLMediaElement.prototype.canPlayType;
+                    HTMLMediaElement.prototype.canPlayType = function(type) {{
+                        const t = String(type || '').toLowerCase();
+                        if (/mp4|webm|mpegurl|hls|ogg|avc1|h264|vp8|vp9/.test(t)) return 'probably';
+                        return origCanPlay ? origCanPlay.call(this, type) : '';
+                    }};
+                }}
+            }} catch (_) {{}}
+
+            // Pre-hide native pixel text immediately in TXT mode (covers ::before/::after/placeholder/svg text)
+            if ({txt_flag} && document.head && !document.getElementById('__tgb_txt_style')) {{
+                const ts = document.createElement('style');
+                ts.id = '__tgb_txt_style';
+                ts.textContent = `*, *::before, *::after, ::placeholder {{ color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }} svg text, svg tspan {{ fill: transparent !important; }}`;
+                document.head.appendChild(ts);
+            }}
+
             for (const v of document.querySelectorAll('video')) {{
                 v.playsInline = true;
                 if (!v.preload || v.preload === 'none') v.preload = 'metadata';
