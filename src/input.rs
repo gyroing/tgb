@@ -1,9 +1,11 @@
+use std::collections::VecDeque;
 use std::io::{self, Write};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TermEvent {
-    ToggleLang,         // Ctrl+Space ONLY (0x00 or CSI 32;5u)
-    Escape,             // Esc
+    ToggleLang,         // Ctrl+Space ONLY (0x00 / CSI 32;5u / CSI 27;5;32~)
+    Escape,             // Standalone Esc
     Enter,              // CR / LF
     Backspace,          // 0x7F / 0x08
     Delete,             // CSI 3~
@@ -25,10 +27,10 @@ pub enum TermEvent {
     // Strict Alt+Shift Browser Bindings
     TabNew,             // Alt+Shift+T
     TabClose,           // Alt+Shift+W
-    TabNext,            // Alt+Shift+] or Alt+Shift+Right
-    TabPrev,            // Alt+Shift+[ or Alt+Shift+Left
-    TabSelect(usize),   // Alt+Shift+1..8
-    TabSelectLast,      // Alt+Shift+9
+    TabNext,            // Alt+Shift+] / Alt+Shift+} / Alt+Shift+Right
+    TabPrev,            // Alt+Shift+[ / Alt+Shift+{ / Alt+Shift+Left
+    TabSelect(usize),   // Alt+Shift+1..8 (or !@#$%^&*)
+    TabSelectLast,      // Alt+Shift+9 (or ()
     TabDuplicate,       // Alt+Shift+D
     TabMute,            // Alt+Shift+M
     ContextMenu,        // Alt+Shift+R
@@ -39,8 +41,8 @@ pub enum TermEvent {
     OpenBookmarks,      // Alt+Shift+B
     AddBookmark,        // Alt+Shift+K
     OpenUrlBar,         // Alt+Shift+L
-    NavBack,            // Alt+Shift+<
-    NavForward,         // Alt+Shift+>
+    NavBack,            // Alt+Shift+< / Alt+Shift+,
+    NavForward,         // Alt+Shift+> / Alt+Shift+.
     NavReload,          // Alt+Shift+G
     NavStop,            // Alt+Shift+P
     OpenDownloads,      // Alt+Shift+J
@@ -51,8 +53,8 @@ pub enum TermEvent {
     FindInPage,         // Alt+Shift+F
     FindNext,           // Alt+Shift+N
     ZoomIn,             // Alt+Shift+= / Alt+Shift++
-    ZoomOut,            // Alt+Shift+-
-    ZoomReset,          // Alt+Shift+0
+    ZoomOut,            // Alt+Shift+- / Alt+Shift+_
+    ZoomReset,          // Alt+Shift+0 / Alt+Shift+)
     TogglePureBlack,    // Alt+Shift+Y
     ToggleUserAgent,    // Alt+Shift+A
     OpenHelpHtml,       // Alt+Shift+F1 / Alt+Shift+?
@@ -75,8 +77,10 @@ impl TermGuard {
                 false
             }
         };
-        // \x1b[8l disables implicit BiDi in PC terminals; ?2004h enables Bracketed Paste; ?1000h/?1006h SGR mouse.
-        let _ = io::stdout().write_all(b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[8l");
+        // Alt screen, hide cursor, SGR mouse (1000+1006), Bracketed Paste (2004), PC BiDi off (8l)
+        let _ = io::stdout().write_all(
+            b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[8l",
+        );
         let _ = io::stdout().flush();
         Self { saved, active }
     }
@@ -84,7 +88,9 @@ impl TermGuard {
 
 impl Drop for TermGuard {
     fn drop(&mut self) {
-        let _ = io::stdout().write_all(b"\x1b[8h\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
+        let _ = io::stdout().write_all(
+            b"\x1b[8h\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l",
+        );
         let _ = io::stdout().flush();
         if self.active {
             unsafe {
@@ -109,127 +115,366 @@ pub fn terminal_size() -> (usize, usize) {
     (80, 24)
 }
 
-fn map_alt_shift_byte(b: u8) -> Option<TermEvent> {
-    match b {
-        b'T' => Some(TermEvent::TabNew),
-        b'W' => Some(TermEvent::TabClose),
-        b']' => Some(TermEvent::TabNext),
-        b'[' => Some(TermEvent::TabPrev),
-        b'1'..=b'8' => Some(TermEvent::TabSelect((b - b'0') as usize)),
-        b'9' => Some(TermEvent::TabSelectLast),
-        b'D' => Some(TermEvent::TabDuplicate),
-        b'M' => Some(TermEvent::TabMute),
-        b'R' => Some(TermEvent::ContextMenu),
-        b'C' => Some(TermEvent::CopyRealText),
-        b'X' => Some(TermEvent::CutRealText),
-        b'V' => Some(TermEvent::PasteSafe),
-        b'H' => Some(TermEvent::OpenHistory),
-        b'B' => Some(TermEvent::OpenBookmarks),
-        b'K' => Some(TermEvent::AddBookmark),
-        b'L' => Some(TermEvent::OpenUrlBar),
-        b'<' | b',' => Some(TermEvent::NavBack),
-        b'>' | b'.' => Some(TermEvent::NavForward),
-        b'G' => Some(TermEvent::NavReload),
-        b'P' => Some(TermEvent::NavStop),
-        b'J' => Some(TermEvent::OpenDownloads),
-        b'U' => Some(TermEvent::OpenUpload),
-        b'S' => Some(TermEvent::SaveHtml),
-        b'E' => Some(TermEvent::SaveResource),
-        b'O' => Some(TermEvent::ToggleWasmServer),
-        b'F' => Some(TermEvent::FindInPage),
-        b'N' => Some(TermEvent::FindNext),
-        b'+' | b'=' => Some(TermEvent::ZoomIn),
-        b'-' | b'_' => Some(TermEvent::ZoomOut),
-        b'0' | b')' => Some(TermEvent::ZoomReset),
-        b'Y' => Some(TermEvent::TogglePureBlack),
-        b'A' => Some(TermEvent::ToggleUserAgent),
-        b'?' => Some(TermEvent::OpenHelpHtml),
+fn map_alt_shift_codepoint(cp: u32) -> Option<TermEvent> {
+    let ch = char::from_u32(cp)?;
+    match ch {
+        'T' | 't' => Some(TermEvent::TabNew),
+        'W' | 'w' => Some(TermEvent::TabClose),
+        ']' | '}' => Some(TermEvent::TabNext),
+        '[' | '{' => Some(TermEvent::TabPrev),
+        '1' | '!' => Some(TermEvent::TabSelect(1)),
+        '2' | '@' => Some(TermEvent::TabSelect(2)),
+        '3' | '#' => Some(TermEvent::TabSelect(3)),
+        '4' | '$' => Some(TermEvent::TabSelect(4)),
+        '5' | '%' => Some(TermEvent::TabSelect(5)),
+        '6' | '^' => Some(TermEvent::TabSelect(6)),
+        '7' | '&' => Some(TermEvent::TabSelect(7)),
+        '8' | '*' => Some(TermEvent::TabSelect(8)),
+        '9' | '(' => Some(TermEvent::TabSelectLast),
+        'D' | 'd' => Some(TermEvent::TabDuplicate),
+        'M' | 'm' => Some(TermEvent::TabMute),
+        'R' | 'r' => Some(TermEvent::ContextMenu),
+        'C' | 'c' => Some(TermEvent::CopyRealText),
+        'X' | 'x' => Some(TermEvent::CutRealText),
+        'V' | 'v' => Some(TermEvent::PasteSafe),
+        'H' | 'h' => Some(TermEvent::OpenHistory),
+        'B' | 'b' => Some(TermEvent::OpenBookmarks),
+        'K' | 'k' => Some(TermEvent::AddBookmark),
+        'L' | 'l' => Some(TermEvent::OpenUrlBar),
+        '<' | ',' => Some(TermEvent::NavBack),
+        '>' | '.' => Some(TermEvent::NavForward),
+        'G' | 'g' => Some(TermEvent::NavReload),
+        'P' | 'p' => Some(TermEvent::NavStop),
+        'J' | 'j' => Some(TermEvent::OpenDownloads),
+        'U' | 'u' => Some(TermEvent::OpenUpload),
+        'S' | 's' => Some(TermEvent::SaveHtml),
+        'E' | 'e' => Some(TermEvent::SaveResource),
+        'O' | 'o' => Some(TermEvent::ToggleWasmServer),
+        'F' | 'f' => Some(TermEvent::FindInPage),
+        'N' | 'n' => Some(TermEvent::FindNext),
+        '+' | '=' => Some(TermEvent::ZoomIn),
+        '-' | '_' => Some(TermEvent::ZoomOut),
+        '0' | ')' => Some(TermEvent::ZoomReset),
+        'Y' | 'y' => Some(TermEvent::TogglePureBlack),
+        'A' | 'a' => Some(TermEvent::ToggleUserAgent),
+        '?' | '/' => Some(TermEvent::OpenHelpHtml),
         _ => None,
     }
 }
 
-pub fn poll_event() -> Option<TermEvent> {
-    let mut pfd = libc::pollfd {
-        fd: libc::STDIN_FILENO,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
-    if ready <= 0 || (pfd.revents & libc::POLLIN) == 0 {
-        return None;
-    }
-
-    let mut buf = [0u8; 4096];
-    let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr() as *mut _, buf.len()) };
-    if n <= 0 {
-        return None;
-    }
-    let s = &buf[..n as usize];
-
-    // Bracketed paste payload
-    if s.starts_with(b"\x1b[200~") {
-        let body = &s[6..];
-        let trimmed = body.strip_suffix(b"\x1b[201~").unwrap_or(body);
-        let text = String::from_utf8_lossy(trimmed).to_string();
-        return Some(TermEvent::BracketedPaste(text));
-    }
-
-    match s {
-        [0] => return Some(TermEvent::ToggleLang), // Ctrl+Space ONLY
-        [27] => return Some(TermEvent::Escape),
-        [13] | [10] => return Some(TermEvent::Enter),
-        [9] => return Some(TermEvent::TabKey),
-        [127] | [8] => return Some(TermEvent::Backspace),
-        b"\x1b[A" => return Some(TermEvent::ArrowUp),
-        b"\x1b[B" => return Some(TermEvent::ArrowDown),
-        b"\x1b[C" => return Some(TermEvent::ArrowRight),
-        b"\x1b[D" => return Some(TermEvent::ArrowLeft),
-        b"\x1b[H" | b"\x1b[1~" => return Some(TermEvent::Home),
-        b"\x1b[F" | b"\x1b[4~" => return Some(TermEvent::End),
-        b"\x1b[5~" => return Some(TermEvent::PageUp),
-        b"\x1b[6~" => return Some(TermEvent::PageDown),
-        b"\x1b[3~" => return Some(TermEvent::Delete),
-        b"\x1b[32;5u" | b"\x1b[32;5~" => return Some(TermEvent::ToggleLang),
-        b"\x1b[1;4C" | b"\x1b[1;8C" => return Some(TermEvent::TabNext),
-        b"\x1b[1;4D" | b"\x1b[1;8D" => return Some(TermEvent::TabPrev),
-        b"\x1b[1;4P" | b"\x1b[1;8P" | b"\x1b[11;4~" | b"\x1b[11;8~" => {
-            return Some(TermEvent::OpenHelpHtml)
-        }
-        _ if s.starts_with(b"\x1b[<") => return parse_sgr_mouse(&s[3..]),
-        _ if s.len() == 2 && s[0] == 27 => {
-            if let Some(ev) = map_alt_shift_byte(s[1]) {
-                return Some(ev);
-            }
-            return None;
-        }
-        _ if s[0] == 27 => return None,
-        _ => {}
-    }
-
-    if let Ok(text) = std::str::from_utf8(s) {
-        if let Some(ch) = text.chars().next() {
-            if !ch.is_control() {
-                return Some(TermEvent::Char(ch));
-            }
-        }
-    }
-    None
+pub struct InputReader {
+    buf: Vec<u8>,
+    queue: VecDeque<TermEvent>,
+    in_paste: bool,
+    paste_buf: Vec<u8>,
+    esc_since: Option<Instant>,
 }
 
-fn parse_sgr_mouse(seq: &[u8]) -> Option<TermEvent> {
-    let text = std::str::from_utf8(seq).ok()?;
-    let end = text.find(['M', 'm'])?;
-    let is_press = text.as_bytes()[end] == b'M';
-    let mut parts = text[..end].split(';');
-    let btn: u32 = parts.next()?.parse().ok()?;
-    let col: usize = parts.next()?.parse::<usize>().ok()?.saturating_sub(1);
-    let row: usize = parts.next()?.parse::<usize>().ok()?.saturating_sub(1);
+impl InputReader {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(4096),
+            queue: VecDeque::new(),
+            in_paste: false,
+            paste_buf: Vec::new(),
+            esc_since: None,
+        }
+    }
 
-    match btn {
-        64 => Some(TermEvent::Scroll(-60)),
-        65 => Some(TermEvent::Scroll(60)),
-        0 if is_press => Some(TermEvent::Click(col, row)),
-        2 if is_press => Some(TermEvent::RightClick(col, row)),
+    pub fn poll_event(&mut self) -> Option<TermEvent> {
+        self.read_available();
+        self.parse_buffer();
+        self.queue.pop_front()
+    }
+
+    fn read_available(&mut self) {
+        loop {
+            let mut pfd = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if ready <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+                break;
+            }
+            let mut tmp = [0u8; 2048];
+            let n = unsafe {
+                libc::read(
+                    libc::STDIN_FILENO,
+                    tmp.as_mut_ptr() as *mut _,
+                    tmp.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            self.buf.extend_from_slice(&tmp[..n as usize]);
+        }
+    }
+
+    fn parse_buffer(&mut self) {
+        while !self.buf.is_empty() {
+            // 1. Inside Bracketed Paste mode: accumulate until ESC[201~
+            if self.in_paste {
+                if let Some(pos) = find_subslice(&self.buf, b"\x1b[201~") {
+                    self.paste_buf.extend_from_slice(&self.buf[..pos]);
+                    self.buf.drain(..pos + 6);
+                    self.in_paste = false;
+                    let text = String::from_utf8_lossy(&self.paste_buf).to_string();
+                    self.paste_buf.clear();
+                    self.queue.push_back(TermEvent::BracketedPaste(text));
+                    continue;
+                } else {
+                    // Keep last 5 bytes in case ESC[201~ is split across reads
+                    if self.buf.len() > 5 {
+                        let take = self.buf.len() - 5;
+                        self.paste_buf.extend_from_slice(&self.buf[..take]);
+                        self.buf.drain(..take);
+                    }
+                    break;
+                }
+            }
+
+            let b0 = self.buf[0];
+
+            // 2. Ctrl+Space -> 0x00 (ONLY single-byte Ctrl shortcut)
+            if b0 == 0x00 {
+                self.buf.remove(0);
+                self.esc_since = None;
+                self.queue.push_back(TermEvent::ToggleLang);
+                continue;
+            }
+
+            // 3. ESC sequences (CSI, SS3, Bracketed Paste, Alt+Shift+<Key>, standalone Esc)
+            if b0 == 0x1b {
+                if self.buf.len() == 1 {
+                    match self.esc_since {
+                        None => {
+                            self.esc_since = Some(Instant::now());
+                            break;
+                        }
+                        Some(t) if t.elapsed() < Duration::from_millis(40) => {
+                            break;
+                        }
+                        Some(_) => {
+                            self.buf.remove(0);
+                            self.esc_since = None;
+                            self.queue.push_back(TermEvent::Escape);
+                            continue;
+                        }
+                    }
+                }
+
+                self.esc_since = None;
+
+                // Bracketed paste start: ESC[200~
+                if self.buf.starts_with(b"\x1b[200~") {
+                    self.buf.drain(..6);
+                    self.in_paste = true;
+                    self.paste_buf.clear();
+                    continue;
+                }
+
+                let b1 = self.buf[1];
+
+                // CSI sequence: ESC [ ... final_byte (0x40..=0x7E)
+                if b1 == b'[' {
+                    // Wait if ESC[200~ might still be arriving
+                    if self.buf.len() < 6 && b"\x1b[200~".starts_with(&self.buf) {
+                        break;
+                    }
+                    let mut end = 2;
+                    while end < self.buf.len() && !((0x40..=0x7e).contains(&self.buf[end])) {
+                        end += 1;
+                    }
+                    if end >= self.buf.len() {
+                        // Incomplete CSI sequence; wait for more bytes (unless absurdly long)
+                        if self.buf.len() > 64 {
+                            self.buf.drain(..2);
+                            continue;
+                        }
+                        break;
+                    }
+                    let final_byte = self.buf[end];
+                    let params = String::from_utf8_lossy(&self.buf[2..end]).to_string();
+                    self.buf.drain(..=end);
+                    if let Some(ev) = parse_csi(&params, final_byte) {
+                        self.queue.push_back(ev);
+                    }
+                    continue;
+                }
+
+                // SS3 sequence: ESC O <byte> (e.g. F1 = ESC O P, Home/End on some terminals)
+                if b1 == b'O' {
+                    if self.buf.len() < 3 {
+                        break;
+                    }
+                    let b2 = self.buf[2];
+                    self.buf.drain(..3);
+                    match b2 {
+                        b'H' => self.queue.push_back(TermEvent::Home),
+                        b'F' => self.queue.push_back(TermEvent::End),
+                        b'P' => self.queue.push_back(TermEvent::OpenHelpHtml),
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                // 2-byte ESC + <char> (Alt+Shift+<Key> or Termux Alt+<Key>)
+                self.buf.drain(..2);
+                if let Some(ev) = map_alt_shift_codepoint(b1 as u32) {
+                    self.queue.push_back(ev);
+                }
+                continue;
+            }
+
+            self.esc_since = None;
+
+            // 4. Standard single-byte control keys
+            if b0 == b'\r' || b0 == b'\n' {
+                self.buf.remove(0);
+                self.queue.push_back(TermEvent::Enter);
+                continue;
+            }
+            if b0 == b'\t' {
+                self.buf.remove(0);
+                self.queue.push_back(TermEvent::TabKey);
+                continue;
+            }
+            if b0 == 0x7f || b0 == 0x08 {
+                self.buf.remove(0);
+                self.queue.push_back(TermEvent::Backspace);
+                continue;
+            }
+            if b0 < 0x20 {
+                // Ignore other raw Ctrl bytes (strict Ctrl+Space discipline)
+                self.buf.remove(0);
+                continue;
+            }
+
+            // 5. UTF-8 character (ASCII or native Persian/Unicode from Android/OS keyboard)
+            let need_len = utf8_char_len(b0);
+            if self.buf.len() < need_len {
+                break;
+            }
+            if let Ok(s) = std::str::from_utf8(&self.buf[..need_len]) {
+                if let Some(ch) = s.chars().next() {
+                    self.queue.push_back(TermEvent::Char(ch));
+                }
+                self.buf.drain(..need_len);
+            } else {
+                self.buf.remove(0);
+            }
+        }
+    }
+}
+
+fn parse_csi(params: &str, final_byte: u8) -> Option<TermEvent> {
+    // SGR Mouse: ESC [ < btn ; col ; row M/m
+    if let Some(sgr) = params.strip_prefix('<') {
+        let mut parts = sgr.split(';');
+        let btn: u32 = parts.next()?.parse().ok()?;
+        let col: usize = parts.next()?.parse::<usize>().ok()?.saturating_sub(1);
+        let row: usize = parts.next()?.parse::<usize>().ok()?.saturating_sub(1);
+        let is_press = final_byte == b'M';
+        return match btn {
+            64 => Some(TermEvent::Scroll(-60)),
+            65 => Some(TermEvent::Scroll(60)),
+            0 if is_press => Some(TermEvent::Click(col, row)),
+            2 if is_press => Some(TermEvent::RightClick(col, row)),
+            _ => None,
+        };
+    }
+
+    // CSI u (Kitty / Termux / modern terminals): ESC [ <codepoint> ; <mod> u
+    if final_byte == b'u' {
+        let mut parts = params.split(';');
+        let cp_str = parts.next()?.split(':').next()?;
+        let cp: u32 = cp_str.parse().ok()?;
+        let mod_val: u32 = parts
+            .next()
+            .and_then(|s| s.split(':').next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        let mods = mod_val.saturating_sub(1);
+        let has_ctrl = (mods & 4) != 0;
+        let has_alt = (mods & 2) != 0;
+        if cp == 32 && has_ctrl {
+            return Some(TermEvent::ToggleLang);
+        }
+        if has_alt {
+            return map_alt_shift_codepoint(cp);
+        }
+        return None;
+    }
+
+    // xterm modifyOtherKeys: ESC [ 27 ; <mod> ; <codepoint> ~
+    if final_byte == b'~' && params.starts_with("27;") {
+        let mut parts = params.split(';');
+        let _27 = parts.next()?;
+        let mod_val: u32 = parts.next()?.parse().ok()?;
+        let cp: u32 = parts.next()?.parse().ok()?;
+        let mods = mod_val.saturating_sub(1);
+        let has_ctrl = (mods & 4) != 0;
+        let has_alt = (mods & 2) != 0;
+        if cp == 32 && has_ctrl {
+            return Some(TermEvent::ToggleLang);
+        }
+        if has_alt {
+            return map_alt_shift_codepoint(cp);
+        }
+        return None;
+    }
+
+    // Ctrl+Space legacy CSI 32;5~
+    if params == "32;5" && final_byte == b'~' {
+        return Some(TermEvent::ToggleLang);
+    }
+
+    // Modified arrows / F1 (Alt+Shift modifier is ;4 or ;8 or ;3)
+    if let Some((first, mod_part)) = params.split_once(';') {
+        let mod_val: u32 = mod_part.split(':').next().and_then(|s| s.parse().ok()).unwrap_or(1);
+        let mods = mod_val.saturating_sub(1);
+        let has_alt = (mods & 2) != 0;
+        if has_alt {
+            match (first, final_byte) {
+                (_, b'C') => return Some(TermEvent::TabNext),
+                (_, b'D') => return Some(TermEvent::TabPrev),
+                ("1", b'P') | ("11", b'~') => return Some(TermEvent::OpenHelpHtml),
+                _ => {}
+            }
+        }
+    }
+
+    match (params, final_byte) {
+        ("", b'A') => Some(TermEvent::ArrowUp),
+        ("", b'B') => Some(TermEvent::ArrowDown),
+        ("", b'C') => Some(TermEvent::ArrowRight),
+        ("", b'D') => Some(TermEvent::ArrowLeft),
+        ("", b'H') | ("1", b'~') | ("7", b'~') => Some(TermEvent::Home),
+        ("", b'F') | ("4", b'~') | ("8", b'~') => Some(TermEvent::End),
+        ("5", b'~') => Some(TermEvent::PageUp),
+        ("6", b'~') => Some(TermEvent::PageDown),
+        ("3", b'~') => Some(TermEvent::Delete),
         _ => None,
     }
+}
+
+fn utf8_char_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if (b & 0xE0) == 0xC0 {
+        2
+    } else if (b & 0xF0) == 0xE0 {
+        3
+    } else if (b & 0xF8) == 0xF0 {
+        4
+    } else {
+        1
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
 }

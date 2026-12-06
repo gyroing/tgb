@@ -79,7 +79,16 @@ impl HybridCompositor {
     /// Graphics & Video layer:
     /// - Fast path for solid-color backgrounds: emits native terminal space + bg color (no octant work).
     /// - Detailed pixels/images/edges: converts 2x4 RGBA pixels into Octant TrueColor cells.
+    pub fn clear_viewport(&mut self, row_offset: usize) {
+        for row in row_offset..self.rows {
+            for col in 0..self.cols {
+                self.back[row * self.cols + col] = Cell::default();
+            }
+        }
+    }
+
     pub fn draw_rgba_octant(&mut self, rgba: &[u8], width: usize, height: usize, row_offset: usize) {
+        self.clear_viewport(row_offset);
         let cols = (width / 2).min(self.cols);
         let avail_rows = self.rows.saturating_sub(row_offset);
         let rows = (height / 4).min(avail_rows);

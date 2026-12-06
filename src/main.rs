@@ -15,29 +15,23 @@ mod wasm_server;
 pub mod c_abi;
 
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use euclid::{Point2D, Rect, Size2D};
-use servo::{
-    JSValue, RenderingContext, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder,
-    WebViewDelegate,
-};
-use url::Url;
+use servo::{JSValue, RenderingContext, ServoBuilder, WebView};
 
 use compositor::HybridCompositor;
-use input::{poll_event, terminal_size, TermEvent, TermGuard};
+use input::{terminal_size, InputReader, TermEvent, TermGuard};
 use keymap::{map_char, InputLang};
 use profile::{local_path_to_file_url, ProfileStore};
-use tabs::{BrowserTab, TabManager};
+use tabs::TabManager;
 use text_edit::TextBuffer;
 use text_overlay::{build_extract_js, TextOverlay};
 use wasm_server::LocalWasmServer;
 
-static FRAME_READY: AtomicBool = AtomicBool::new(false);
 static RESIZED: AtomicBool = AtomicBool::new(false);
 static QUIT: AtomicBool = AtomicBool::new(false);
 
@@ -56,7 +50,7 @@ enum UiMode {
 
 #[derive(Clone, Debug)]
 struct PendingDialog {
-    kind: String,    // ALERT | CONFIRM | PROMPT | BEFOREUNLOAD
+    kind: String,
     message: String,
     input: TextBuffer,
 }
@@ -67,14 +61,6 @@ extern "C" fn on_signal(_: libc::c_int) {
 
 extern "C" fn on_winch(_: libc::c_int) {
     RESIZED.store(true, Ordering::SeqCst);
-}
-
-struct TgbDelegate;
-impl WebViewDelegate for TgbDelegate {
-    fn notify_new_frame_ready(&self, webview: WebView) {
-        webview.paint();
-        FRAME_READY.store(true, Ordering::SeqCst);
-    }
 }
 
 #[cfg(target_os = "android")]
@@ -138,10 +124,6 @@ fn guess_mime_from_path(path: &Path) -> &'static str {
     }
 }
 
-/// Installs non-destructive page bridge:
-/// - Pure Black (#000000) stylesheet + MutationObserver persistence
-/// - Real User-Agent identity override (Desktop / Mobile)
-/// - Non-blocking JS dialogs (alert/confirm/prompt/beforeunload) & window.open() popup queue
 fn install_page_bridge(webview: &WebView, pure_black: bool, mobile_ua: bool) {
     let blk_disabled = if pure_black { "false" } else { "true" };
     let ua_str = if mobile_ua {
@@ -167,7 +149,6 @@ fn install_page_bridge(webview: &WebView, pure_black: bool, mobile_ua: bool) {
             if (!window.__tgb_bridge_installed) {{
                 window.__tgb_bridge_installed = true;
                 window.__tgb_queue = [];
-                window.__tgb_last_dialog_res = null;
                 window.alert = (msg) => {{
                     window.__tgb_queue.push('DIALOG|ALERT|' + String(msg || '').replace(/[\r\n|]/g, ' '));
                 }};
@@ -229,8 +210,6 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "https://example.com".to_string());
     let initial_url = normalize_url_input(&raw_arg);
-    let parsed_url =
-        Url::parse(&initial_url).unwrap_or_else(|_| Url::parse("https://example.com").unwrap());
 
     let (mut cols, mut rows) = terminal_size();
     let mut bar_rows = if rows > 4 { 1 } else { 0 };
@@ -239,29 +218,19 @@ fn main() {
     let mut height = (view_rows * 4) as u32;
     let mut view_size = PhysicalSize::new(width, height);
 
-    let rendering_context = Rc::new(
-        SoftwareRenderingContext::new(view_size)
-            .expect("Failed to create headless software rendering context"),
-    );
-
+    let frame_ready = Arc::new(AtomicBool::new(true));
     let servo = ServoBuilder::default().build();
-    let first_wv = WebViewBuilder::new(&servo, rendering_context.clone())
-        .url(parsed_url)
-        .delegate(Rc::new(TgbDelegate))
-        .build();
-
-    let mut tab_mgr = TabManager::new(BrowserTab {
-        webview: first_wv,
-        url: initial_url.clone(),
-        muted: false,
-        zoom: 100,
-    });
+    let mut tab_mgr = TabManager::new(&servo, &initial_url, view_size, Arc::clone(&frame_ready));
 
     let mut store = ProfileStore::load();
     store.record_history(&initial_url);
 
+    // Local WASM server starts ON by default (toggleable with Alt+Shift+O, cleanly stops on exit)
     let mut wasm_srv = LocalWasmServer::new();
+    let _ = wasm_srv.start(&store.downloads_dir);
+
     let _guard = TermGuard::enter();
+    let mut reader = InputReader::new();
     let mut comp = HybridCompositor::new(cols, rows);
     let mut overlay = TextOverlay::new();
 
@@ -293,8 +262,10 @@ fn main() {
     let mut last_img_h: usize = 0;
     let mut need_text_sync = false;
     let mut need_bridge_apply = true;
+    let mut need_redraw_cached = false;
     let mut last_sync = Instant::now() - Duration::from_secs(2);
     let mut last_bridge_poll = Instant::now();
+    let mut last_periodic_paint = Instant::now();
 
     let mut rect = Rect::new(
         Point2D::new(0, 0),
@@ -322,18 +293,18 @@ fn main() {
                 Point2D::new(0, 0),
                 Size2D::new(width as i32, height as i32),
             );
-            rendering_context.resize(view_size);
-            tab_mgr.active_tab().webview.resize(view_size);
+            tab_mgr.resize_active_if_needed(view_size);
             comp.resize(cols, rows);
+            comp.clear_viewport(bar_rows);
             last_rgba.clear();
             last_img_w = 0;
             last_img_h = 0;
             need_text_sync = overlay.enabled;
             bar_dirty = true;
-            FRAME_READY.store(true, Ordering::SeqCst);
+            frame_ready.store(true, Ordering::SeqCst);
         }
 
-        // 2. Drain async results (Clipboard, HTML Save, Image/Script Save, Upload trigger, Popups, JS Dialogs)
+        // 2. Drain async results
         if open_upload_req.swap(false, Ordering::SeqCst) {
             ui_mode = UiMode::ModalUpload;
             upload_buf.clear();
@@ -376,17 +347,12 @@ fn main() {
         if let Ok(mut evs) = pending_bridge_events.lock() {
             for item in evs.drain(..) {
                 if let Some(pop_url) = item.strip_prefix("POPUP|") {
-                    tab_mgr.new_tab(
-                        &servo,
-                        &rendering_context,
-                        Rc::new(TgbDelegate),
-                        pop_url,
-                        view_size,
-                    );
+                    tab_mgr.new_tab(&servo, pop_url, view_size);
                     store.record_history(pop_url);
+                    last_rgba.clear();
                     comp.invalidate_full_clear();
                     need_bridge_apply = true;
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 } else if let Some(rest) = item.strip_prefix("DIALOG|") {
                     let mut p = rest.splitn(3, '|');
@@ -414,33 +380,32 @@ fn main() {
             }
         }
 
-        // 3. Process terminal input events
-        while let Some(ev) = poll_event() {
+        // 3. Process ALL queued terminal input events (zero dropped bytes)
+        while let Some(ev) = reader.poll_event() {
             match ev {
                 TermEvent::ToggleLang => {
                     lang.toggle();
+                    toast_msg = format!("LANG:{}", lang.label());
                     bar_dirty = true;
                 }
                 TermEvent::TabNew => {
-                    tab_mgr.new_tab(
-                        &servo,
-                        &rendering_context,
-                        Rc::new(TgbDelegate),
-                        "about:blank",
-                        view_size,
-                    );
+                    tab_mgr.new_tab(&servo, "about:blank", view_size);
                     ui_mode = UiMode::UrlBar;
                     url_buf.clear();
+                    last_rgba.clear();
                     comp.invalidate_full_clear();
                     need_bridge_apply = true;
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    toast_msg = format!("TAB {}/{}", tab_mgr.active + 1, tab_mgr.len());
+                    frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::TabClose => {
                     if tab_mgr.close_active() {
-                        tab_mgr.active_tab().webview.resize(view_size);
+                        tab_mgr.resize_active_if_needed(view_size);
+                        last_rgba.clear();
                         comp.invalidate_full_clear();
-                        FRAME_READY.store(true, Ordering::SeqCst);
+                        tab_mgr.active_tab().webview.paint();
+                        frame_ready.store(true, Ordering::SeqCst);
                         bar_dirty = true;
                     } else {
                         let urls: Vec<String> = tab_mgr.tabs.iter().map(|t| t.url.clone()).collect();
@@ -451,44 +416,47 @@ fn main() {
                 }
                 TermEvent::TabNext => {
                     tab_mgr.next();
-                    tab_mgr.active_tab().webview.resize(view_size);
+                    tab_mgr.resize_active_if_needed(view_size);
+                    last_rgba.clear();
                     comp.invalidate_full_clear();
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    tab_mgr.active_tab().webview.paint();
+                    frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::TabPrev => {
                     tab_mgr.prev();
-                    tab_mgr.active_tab().webview.resize(view_size);
+                    tab_mgr.resize_active_if_needed(view_size);
+                    last_rgba.clear();
                     comp.invalidate_full_clear();
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    tab_mgr.active_tab().webview.paint();
+                    frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::TabSelect(n) => {
                     tab_mgr.select_one_based(n);
-                    tab_mgr.active_tab().webview.resize(view_size);
+                    tab_mgr.resize_active_if_needed(view_size);
+                    last_rgba.clear();
                     comp.invalidate_full_clear();
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    tab_mgr.active_tab().webview.paint();
+                    frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::TabSelectLast => {
                     tab_mgr.select_last();
-                    tab_mgr.active_tab().webview.resize(view_size);
+                    tab_mgr.resize_active_if_needed(view_size);
+                    last_rgba.clear();
                     comp.invalidate_full_clear();
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    tab_mgr.active_tab().webview.paint();
+                    frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::TabDuplicate => {
                     let cur_url = tab_mgr.active_tab().url.clone();
-                    tab_mgr.new_tab(
-                        &servo,
-                        &rendering_context,
-                        Rc::new(TgbDelegate),
-                        &cur_url,
-                        view_size,
-                    );
+                    tab_mgr.new_tab(&servo, &cur_url, view_size);
+                    last_rgba.clear();
                     comp.invalidate_full_clear();
                     need_bridge_apply = true;
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::TabMute => {
@@ -499,6 +467,7 @@ fn main() {
                         format!("document.querySelectorAll('video,audio').forEach(e=>e.muted={});", m),
                         |_| {},
                     );
+                    toast_msg = if tab.muted { "MUTED".to_string() } else { "UNMUTED".to_string() };
                     bar_dirty = true;
                 }
                 TermEvent::ToggleWasmServer => {
@@ -515,16 +484,11 @@ fn main() {
                 }
                 TermEvent::OpenHelpHtml => {
                     let help_url = store.ensure_help_html_url();
-                    tab_mgr.new_tab(
-                        &servo,
-                        &rendering_context,
-                        Rc::new(TgbDelegate),
-                        &help_url,
-                        view_size,
-                    );
+                    tab_mgr.new_tab(&servo, &help_url, view_size);
+                    last_rgba.clear();
                     comp.invalidate_full_clear();
                     need_bridge_apply = true;
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::OpenUrlBar => {
@@ -567,26 +531,43 @@ fn main() {
                     if !q.is_empty() {
                         let js = format!("window.find('{}');", js_escape(&q));
                         tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
-                        FRAME_READY.store(true, Ordering::SeqCst);
+                        frame_ready.store(true, Ordering::SeqCst);
                     }
                 }
                 TermEvent::NavBack => {
-                    tab_mgr.active_tab().webview.evaluate_javascript("history.back();".to_string(), |_| {});
-                    comp.invalidate_full_clear();
-                    need_bridge_apply = true;
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    if tab_mgr.go_back(&servo, view_size) {
+                        last_rgba.clear();
+                        comp.invalidate_full_clear();
+                        need_bridge_apply = true;
+                        toast_msg = "BACK".to_string();
+                    } else {
+                        tab_mgr.active_tab().webview.evaluate_javascript("history.back();".to_string(), |_| {});
+                        comp.invalidate_full_clear();
+                    }
+                    frame_ready.store(true, Ordering::SeqCst);
+                    bar_dirty = true;
                 }
                 TermEvent::NavForward => {
-                    tab_mgr.active_tab().webview.evaluate_javascript("history.forward();".to_string(), |_| {});
-                    comp.invalidate_full_clear();
-                    need_bridge_apply = true;
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    if tab_mgr.go_forward(&servo, view_size) {
+                        last_rgba.clear();
+                        comp.invalidate_full_clear();
+                        need_bridge_apply = true;
+                        toast_msg = "FWD".to_string();
+                    } else {
+                        tab_mgr.active_tab().webview.evaluate_javascript("history.forward();".to_string(), |_| {});
+                        comp.invalidate_full_clear();
+                    }
+                    frame_ready.store(true, Ordering::SeqCst);
+                    bar_dirty = true;
                 }
                 TermEvent::NavReload => {
-                    tab_mgr.active_tab().webview.evaluate_javascript("location.reload();".to_string(), |_| {});
+                    tab_mgr.reload_active(&servo, view_size);
+                    last_rgba.clear();
                     comp.invalidate_full_clear();
                     need_bridge_apply = true;
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    toast_msg = "RELOAD".to_string();
+                    frame_ready.store(true, Ordering::SeqCst);
+                    bar_dirty = true;
                 }
                 TermEvent::NavStop => {
                     tab_mgr.active_tab().webview.evaluate_javascript("window.stop();".to_string(), |_| {});
@@ -601,7 +582,8 @@ fn main() {
                         format!("document.documentElement.style.zoom='{}%';", z),
                         |_| {},
                     );
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    toast_msg = format!("ZOOM {}%", z);
+                    frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::ZoomOut => {
@@ -612,7 +594,8 @@ fn main() {
                         format!("document.documentElement.style.zoom='{}%';", z),
                         |_| {},
                     );
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    toast_msg = format!("ZOOM {}%", z);
+                    frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::ZoomReset => {
@@ -622,14 +605,15 @@ fn main() {
                         "document.documentElement.style.zoom='100%';".to_string(),
                         |_| {},
                     );
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    toast_msg = "ZOOM 100%".to_string();
+                    frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::TogglePureBlack => {
                     pure_black = !pure_black;
                     install_page_bridge(&tab_mgr.active_tab().webview, pure_black, mobile_ua);
                     comp.invalidate_full_clear();
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::ToggleUserAgent => {
@@ -720,7 +704,7 @@ fn main() {
                                     esc
                                 );
                                 tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
-                                FRAME_READY.store(true, Ordering::SeqCst);
+                                frame_ready.store(true, Ordering::SeqCst);
                             }
                         }
                     }
@@ -758,7 +742,7 @@ fn main() {
                                 esc
                             );
                             tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
-                            FRAME_READY.store(true, Ordering::SeqCst);
+                            frame_ready.store(true, Ordering::SeqCst);
                         }
                     }
                 }
@@ -780,7 +764,6 @@ fn main() {
                     });
                 }
                 TermEvent::SaveResource => {
-                    // Extracts real image (via canvas/dataURL) or real script source from element under cursor or page
                     let slot = Arc::clone(&pending_save_res);
                     let (px, py) = last_cursor_px;
                     let js = format!(
@@ -831,7 +814,7 @@ fn main() {
                         px, py
                     );
                     tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    frame_ready.store(true, Ordering::SeqCst);
                 }
                 TermEvent::Escape => {
                     ui_mode = UiMode::Nav;
@@ -840,12 +823,11 @@ fn main() {
                         "if(document.activeElement) document.activeElement.blur();".to_string(),
                         |_| {},
                     );
+                    need_redraw_cached = true;
                     comp.invalidate();
-                    FRAME_READY.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::TabKey => {
-                    // Cycles real focusable DOM elements (React buttons, links, inputs, checkboxes, radios)
                     let f_slot = Arc::clone(&input_focused);
                     let f_chg = Arc::clone(&focus_changed);
                     let js = r#"(() => {
@@ -866,7 +848,7 @@ fn main() {
                             f_chg.store(true, Ordering::SeqCst);
                         }
                     });
-                    FRAME_READY.store(true, Ordering::SeqCst);
+                    frame_ready.store(true, Ordering::SeqCst);
                 }
                 TermEvent::PageUp => {
                     tab_mgr.active_tab().webview.evaluate_javascript(
@@ -874,7 +856,6 @@ fn main() {
                         |_| {},
                     );
                     comp.invalidate();
-                    FRAME_READY.store(true, Ordering::SeqCst);
                 }
                 TermEvent::PageDown => {
                     tab_mgr.active_tab().webview.evaluate_javascript(
@@ -882,7 +863,6 @@ fn main() {
                         |_| {},
                     );
                     comp.invalidate();
-                    FRAME_READY.store(true, Ordering::SeqCst);
                 }
                 TermEvent::Home => match ui_mode {
                     UiMode::UrlBar => { url_buf.move_home(); bar_dirty = true; }
@@ -900,7 +880,6 @@ fn main() {
                     _ => {
                         tab_mgr.active_tab().webview.evaluate_javascript("window.scrollTo(0, 0);".to_string(), |_| {});
                         comp.invalidate();
-                        FRAME_READY.store(true, Ordering::SeqCst);
                     }
                 },
                 TermEvent::End => match ui_mode {
@@ -919,7 +898,6 @@ fn main() {
                     _ => {
                         tab_mgr.active_tab().webview.evaluate_javascript("window.scrollTo(0, document.body.scrollHeight);".to_string(), |_| {});
                         comp.invalidate();
-                        FRAME_READY.store(true, Ordering::SeqCst);
                     }
                 },
                 TermEvent::ArrowLeft => match ui_mode {
@@ -938,7 +916,6 @@ fn main() {
                     _ => {
                         tab_mgr.active_tab().webview.evaluate_javascript("window.scrollBy(-40, 0);".to_string(), |_| {});
                         comp.invalidate();
-                        FRAME_READY.store(true, Ordering::SeqCst);
                     }
                 },
                 TermEvent::ArrowRight => match ui_mode {
@@ -957,7 +934,6 @@ fn main() {
                     _ => {
                         tab_mgr.active_tab().webview.evaluate_javascript("window.scrollBy(40, 0);".to_string(), |_| {});
                         comp.invalidate();
-                        FRAME_READY.store(true, Ordering::SeqCst);
                     }
                 },
                 TermEvent::Delete => match ui_mode {
@@ -984,7 +960,7 @@ fn main() {
                             el.dispatchEvent(new Event('input', {bubbles:true}));
                         })()"#.to_string();
                         tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
-                        FRAME_READY.store(true, Ordering::SeqCst);
+                        frame_ready.store(true, Ordering::SeqCst);
                     }
                     _ => {}
                 },
@@ -1007,7 +983,6 @@ fn main() {
                     );
                     tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
                     comp.invalidate();
-                    FRAME_READY.store(true, Ordering::SeqCst);
                 }
                 TermEvent::ArrowUp => match ui_mode {
                     UiMode::ModalHistory | UiMode::ModalBookmarks | UiMode::ModalDownloads => {
@@ -1017,7 +992,6 @@ fn main() {
                     _ => {
                         tab_mgr.active_tab().webview.evaluate_javascript("window.scrollBy(0, -48);".to_string(), |_| {});
                         comp.invalidate();
-                        FRAME_READY.store(true, Ordering::SeqCst);
                     }
                 },
                 TermEvent::ArrowDown => match ui_mode {
@@ -1036,7 +1010,6 @@ fn main() {
                     _ => {
                         tab_mgr.active_tab().webview.evaluate_javascript("window.scrollBy(0, 48);".to_string(), |_| {});
                         comp.invalidate();
-                        FRAME_READY.store(true, Ordering::SeqCst);
                     }
                 },
                 TermEvent::RightClick(col, row) => {
@@ -1049,7 +1022,7 @@ fn main() {
                             px, py
                         );
                         tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
-                        FRAME_READY.store(true, Ordering::SeqCst);
+                        frame_ready.store(true, Ordering::SeqCst);
                     }
                 }
                 TermEvent::Click(col, row) => {
@@ -1117,7 +1090,6 @@ fn main() {
                             }
                         });
                         comp.invalidate();
-                        FRAME_READY.store(true, Ordering::SeqCst);
                     }
                 }
                 TermEvent::Enter => match ui_mode {
@@ -1126,13 +1098,12 @@ fn main() {
                         if target.starts_with("mailto:") || target.starts_with("tel:") {
                             toast_msg = format!("LINK: {}", target);
                         } else if !target.is_empty() {
-                            tab_mgr.active_tab_mut().url = target.clone();
+                            tab_mgr.navigate_active(&servo, &target, view_size, true);
                             store.record_history(&target);
-                            let js = format!("window.location.href = '{}';", js_escape(&target));
-                            tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
+                            last_rgba.clear();
                             comp.invalidate_full_clear();
                             need_bridge_apply = true;
-                            FRAME_READY.store(true, Ordering::SeqCst);
+                            frame_ready.store(true, Ordering::SeqCst);
                         }
                         ui_mode = UiMode::Nav;
                         bar_dirty = true;
@@ -1142,31 +1113,33 @@ fn main() {
                         if !q.is_empty() {
                             let js = format!("window.find('{}');", js_escape(&q));
                             tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
-                            FRAME_READY.store(true, Ordering::SeqCst);
+                            frame_ready.store(true, Ordering::SeqCst);
                         }
                         ui_mode = UiMode::Nav;
                         bar_dirty = true;
                     }
                     UiMode::ModalHistory => {
                         if let Some(u) = store.history.get(modal_sel).cloned() {
-                            tab_mgr.active_tab_mut().url = u.clone();
-                            let js = format!("window.location.href = '{}';", js_escape(&u));
-                            tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
+                            tab_mgr.navigate_active(&servo, &u, view_size, true);
+                            last_rgba.clear();
                             comp.invalidate_full_clear();
                             need_bridge_apply = true;
-                            FRAME_READY.store(true, Ordering::SeqCst);
+                            frame_ready.store(true, Ordering::SeqCst);
+                        } else {
+                            need_redraw_cached = true;
                         }
                         ui_mode = UiMode::Nav;
                         bar_dirty = true;
                     }
                     UiMode::ModalBookmarks => {
                         if let Some(u) = store.bookmarks.get(modal_sel).cloned() {
-                            tab_mgr.active_tab_mut().url = u.clone();
-                            let js = format!("window.location.href = '{}';", js_escape(&u));
-                            tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
+                            tab_mgr.navigate_active(&servo, &u, view_size, true);
+                            last_rgba.clear();
                             comp.invalidate_full_clear();
                             need_bridge_apply = true;
-                            FRAME_READY.store(true, Ordering::SeqCst);
+                            frame_ready.store(true, Ordering::SeqCst);
+                        } else {
+                            need_redraw_cached = true;
                         }
                         ui_mode = UiMode::Nav;
                         bar_dirty = true;
@@ -1182,7 +1155,6 @@ fn main() {
                                     .unwrap_or("upload.bin");
                                 let mime = guess_mime_from_path(p);
                                 let encoded = b64::encode(&bytes);
-                                // Inject real File into active/first <input type="file"> via DataTransfer
                                 let js = format!(
                                     r#"(() => {{
                                         const inp = window.__tgb_file_input || document.querySelector('input[type="file"]');
@@ -1203,12 +1175,13 @@ fn main() {
                                 );
                                 tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
                                 toast_msg = format!("UPLOADED {} ({} B)", fname, bytes.len());
-                                FRAME_READY.store(true, Ordering::SeqCst);
+                                frame_ready.store(true, Ordering::SeqCst);
                             }
                             Err(e) => {
                                 toast_msg = format!("UPLOAD ERR: {}", e);
                             }
                         }
+                        need_redraw_cached = true;
                         ui_mode = UiMode::Nav;
                         bar_dirty = true;
                     }
@@ -1216,10 +1189,12 @@ fn main() {
                         if let Some(d) = active_dialog.take() {
                             toast_msg = format!("{} OK", d.kind);
                         }
+                        need_redraw_cached = true;
                         ui_mode = UiMode::Nav;
                         bar_dirty = true;
                     }
                     UiMode::ModalDownloads => {
+                        need_redraw_cached = true;
                         ui_mode = UiMode::Nav;
                         bar_dirty = true;
                     }
@@ -1235,15 +1210,12 @@ fn main() {
                         })()"#.to_string();
                         tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
                         comp.invalidate();
-                        FRAME_READY.store(true, Ordering::SeqCst);
                     }
                     UiMode::Nav => {
-                        // Activate currently focused element (e.g. after Tab navigation)
                         tab_mgr.active_tab().webview.evaluate_javascript(
                             "if(document.activeElement && document.activeElement.click) document.activeElement.click();".to_string(),
                             |_| {},
                         );
-                        FRAME_READY.store(true, Ordering::SeqCst);
                     }
                 },
                 TermEvent::Backspace => match ui_mode {
@@ -1272,7 +1244,7 @@ fn main() {
                             el.dispatchEvent(new Event('input', {bubbles:true}));
                         })()"#.to_string();
                         tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
-                        FRAME_READY.store(true, Ordering::SeqCst);
+                        frame_ready.store(true, Ordering::SeqCst);
                     }
                     _ => {}
                 },
@@ -1321,18 +1293,16 @@ fn main() {
                             esc
                         );
                         tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
-                        FRAME_READY.store(true, Ordering::SeqCst);
+                        frame_ready.store(true, Ordering::SeqCst);
                     }
                     UiMode::Nav => match raw_ch {
                         'j' => {
                             tab_mgr.active_tab().webview.evaluate_javascript("window.scrollBy(0, 48);".to_string(), |_| {});
                             comp.invalidate();
-                            FRAME_READY.store(true, Ordering::SeqCst);
                         }
                         'k' => {
                             tab_mgr.active_tab().webview.evaluate_javascript("window.scrollBy(0, -48);".to_string(), |_| {});
                             comp.invalidate();
-                            FRAME_READY.store(true, Ordering::SeqCst);
                         }
                         ' ' => {
                             tab_mgr.active_tab().webview.evaluate_javascript(
@@ -1340,7 +1310,6 @@ fn main() {
                                 |_| {},
                             );
                             comp.invalidate();
-                            FRAME_READY.store(true, Ordering::SeqCst);
                         }
                         'i' | 'I' => {
                             ui_mode = UiMode::Input;
@@ -1354,7 +1323,7 @@ fn main() {
                             overlay.toggle();
                             need_text_sync = overlay.enabled;
                             comp.invalidate_full_clear();
-                            FRAME_READY.store(true, Ordering::SeqCst);
+                            frame_ready.store(true, Ordering::SeqCst);
                             bar_dirty = true;
                         }
                         _ => {}
@@ -1386,7 +1355,14 @@ fn main() {
 
         servo.spin_event_loop();
 
-        let has_frame = FRAME_READY.swap(false, Ordering::SeqCst);
+        // Ensure first paint after tab switch / resize / navigation is never missed
+        if last_rgba.is_empty() && last_periodic_paint.elapsed() >= Duration::from_millis(120) {
+            last_periodic_paint = Instant::now();
+            tab_mgr.active_tab().webview.paint();
+            frame_ready.store(true, Ordering::SeqCst);
+        }
+
+        let has_frame = frame_ready.swap(false, Ordering::SeqCst);
         let mut should_flush = false;
 
         if has_frame {
@@ -1395,7 +1371,7 @@ fn main() {
                 need_bridge_apply = false;
             }
             tab_mgr.active_tab().webview.paint();
-            if let Some(img) = rendering_context.read_to_image(rect.into()) {
+            if let Some(img) = tab_mgr.active_tab().ctx.read_to_image(rect.into()) {
                 last_img_w = img.width() as usize;
                 last_img_h = img.height() as usize;
                 last_rgba.clear();
@@ -1410,6 +1386,13 @@ fn main() {
             if overlay.enabled && last_sync.elapsed() >= Duration::from_millis(300) {
                 need_text_sync = true;
             }
+        } else if need_redraw_cached && !last_rgba.is_empty() {
+            need_redraw_cached = false;
+            comp.draw_rgba_octant(&last_rgba, last_img_w, last_img_h, bar_rows);
+            if overlay.enabled {
+                comp.overlay_text(&overlay.spans);
+            }
+            should_flush = true;
         }
 
         if overlay.enabled && need_text_sync && last_sync.elapsed() >= Duration::from_millis(80) {
