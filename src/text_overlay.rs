@@ -530,7 +530,7 @@ pub fn build_extract_js(txt_mode: bool) -> String {
   const out = [];
 
   let blockCount = 0;
-  const MAX_BLOCKS = 300;
+  const MAX_BLOCKS = 800;
 
   const SKIP = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','LINK','SVG','IMG','VIDEO','AUDIO','CANVAS','IFRAME','OBJECT','OPTION']);
   const BLOCK_TAGS = new Set(['P','H1','H2','H3','H4','H5','H6','LI','TD','TH','DT','DD','BLOCKQUOTE','FIGCAPTION','PRE','SECTION','ARTICLE','MAIN','ASIDE','NAV','HEADER','FOOTER','DIV','UL','OL','DL','TABLE','TR','FORM','FIELDSET','BUTTON','SUMMARY']);
@@ -546,13 +546,14 @@ pub fn build_extract_js(txt_mode: bool) -> String {
     return d === 'block' || d === 'list-item' || d === 'table-cell' || d === 'flex' || d === 'grid' || d === 'flow-root';
   }}
 
-  function isVisible(el) {{
+  // Container visibility check: ONLY prune display:none or opacity:0!
+  // NEVER prune by container getBoundingClientRect() because float/absolute/display:contents wrappers
+  // (like entekhab.ir) often have height=0 while their text children are fully visible in the viewport.
+  function isContainerAlive(el) {{
     if (!el || el.id === '__tgb_media_lightbox') return false;
     const cs = getComputedStyle(el);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
-    const r = el.getBoundingClientRect();
-    if (r.width < 2 || r.height < 2) return false;
-    if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) return false;
+    if (cs.display === 'none' || cs.opacity === '0') return false;
+    if (cs.visibility === 'hidden' && el.childElementCount === 0) return false;
     return true;
   }}
 
@@ -639,12 +640,21 @@ pub fn build_extract_js(txt_mode: bool) -> String {
     if (!plain) return;
 
     const cr = container.getBoundingClientRect();
+    const hasContainerBox = cr.width >= 6 && cr.height >= 4;
     const isMultiLine = lineCountEst > 1 || encoded.includes('\x1c') || plain.length > 26;
-    const left = Math.max(0, isMultiLine ? cr.left : (isFinite(minL) ? Math.max(cr.left, minL) : cr.left));
-    const right = Math.min(vw, isMultiLine ? cr.right : (isFinite(maxR) ? Math.min(cr.right, maxR + 8) : cr.right));
-    const top = isFinite(minT) ? Math.max(cr.top, minT) : cr.top;
-    const bottom = isFinite(maxB) ? Math.min(cr.bottom, maxB) : cr.bottom;
-    if (right - left < 6 || bottom - top < 2) return;
+    const rawL = (isMultiLine && hasContainerBox)
+      ? cr.left
+      : (isFinite(minL) ? (hasContainerBox ? Math.max(cr.left, minL) : minL) : cr.left);
+    const rawR = (isMultiLine && hasContainerBox)
+      ? cr.right
+      : (isFinite(maxR) ? (hasContainerBox ? Math.min(cr.right, maxR + 8) : maxR + 8) : cr.right);
+    const rawT = isFinite(minT) ? minT : cr.top;
+    const rawB = isFinite(maxB) ? maxB : cr.bottom;
+    const left = Math.max(0, rawL);
+    const right = Math.min(vw, rawR);
+    const top = rawT;
+    const bottom = rawB;
+    if (right - left < 4 || bottom - top < 2) return;
     if (bottom <= 0 || top >= vh || right <= 0 || left >= vw) return;
 
     const ccs = getComputedStyle(container);
@@ -664,7 +674,7 @@ pub fn build_extract_js(txt_mode: bool) -> String {
     if (blockCount >= MAX_BLOCKS) return;
     if (!el || el.nodeType !== 1 || SKIP.has(el.tagName)) return;
     if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return;
-    if (!isVisible(el)) return;
+    if (!isContainerAlive(el)) return;
 
     let run = [];
     for (const child of el.childNodes) {{

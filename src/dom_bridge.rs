@@ -223,6 +223,8 @@ pub fn build_deep_click_js(px: usize, py: usize) -> String {
                     return 'VIDEO_INLINE';
                 }} else if (vUrl && !vUrl.startsWith('blob:')) {{
                     return 'VIDEO_EXT:' + vUrl;
+                }} else {{
+                    return 'VIDEO_EXT:PAGE:' + window.location.href;
                 }}
             }}
 
@@ -296,15 +298,32 @@ pub fn build_deep_click_js(px: usize, py: usize) -> String {
 
 pub fn build_video_find_js() -> String {
     r#"(() => {
+        // 1. Try direct progressive video URL first
+        let hasBlobVideo = false;
         for (const v of document.querySelectorAll('video')) {
             const s = v.querySelector('source[src]');
             const u = v.currentSrc || v.src || (s ? s.src : '') || '';
             if (u && !u.startsWith('blob:')) return u;
+            hasBlobVideo = true;
         }
+        // 2. YouTube in-page progressive stream (if available without yt-dlp)
+        try {
+            const pr = window.ytInitialPlayerResponse;
+            if (pr && pr.streamingData && Array.isArray(pr.streamingData.formats)) {
+                for (const f of pr.streamingData.formats) {
+                    if (f && f.url) return f.url;
+                }
+            }
+        } catch (_) {}
         const og = document.querySelector('meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"]');
-        if (og && og.content) return og.content;
+        if (og && og.content && !/youtube\.com\/embed/i.test(og.content)) return og.content;
         for (const a of document.querySelectorAll('a[href]')) {
             if (/\.(mp4|webm|m3u8|mkv)(\?|$)/i.test(a.href)) return a.href;
+        }
+        // 3. YouTube / Aparat / Vimeo / Twitch / blob: MSE video -> resolve via yt-dlp in Rust
+        const href = window.location.href || '';
+        if (hasBlobVideo || /youtube\.com\/watch|youtube\.com\/shorts|youtu\.be\/|aparat\.com\/v\/|vimeo\.com\//i.test(href)) {
+            return 'PAGE:' + href;
         }
         return '';
     })()"#
