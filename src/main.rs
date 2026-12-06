@@ -133,7 +133,7 @@ fn request_text_sync(
     if text_in_flight.load(Ordering::SeqCst) {
         // Watchdog: recover automatically if Servo dropped a callback during navigation/resize
         if text_in_flight_since
-            .map(|t| t.elapsed() < Duration::from_millis(1200))
+            .map(|t| t.elapsed() < Duration::from_millis(5000))
             .unwrap_or(false)
         {
             return;
@@ -265,7 +265,7 @@ fn main() {
     let mut last_img_h: usize = 0;
     let mut last_frame_hash: u64 = 0;
     let mut force_next_draw = true;
-    let mut need_text_sync = true;
+    let mut need_text_sync = false;
     let mut need_bridge_apply = true;
     let mut need_redraw_cached = false;
     let mut delayed_repaint_at: Option<Instant> = None;
@@ -1985,7 +1985,7 @@ fn main() {
                         }
                         frame_count += 1;
                         should_flush = true;
-                        if overlay.enabled && last_sync.elapsed() >= Duration::from_millis(240) {
+                        if overlay.enabled && last_sync.elapsed() >= Duration::from_millis(900) {
                             need_text_sync = true;
                         }
                     }
@@ -2085,7 +2085,7 @@ fn main() {
             let cur_url = &engine.active_tab().url;
             let tab_tag = format!("T{}/{}", engine.active + 1, engine.len());
             let wasm_tag = if wasm_srv.is_running() { "WASM" } else { "OFF" };
-            let mode_tag = if overlay.enabled { "V51-TXT" } else { "V51-PIX" };
+            let mode_tag = if overlay.enabled { "V52-TXT" } else { "V52-PIX" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
             let z = engine.active_tab().zoom;
             let z_tag = if z != 100 { format!("|{}%", z) } else { String::new() };

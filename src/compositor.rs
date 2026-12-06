@@ -99,32 +99,32 @@ impl HybridCompositor {
         if cols == 0 || avail_rows == 0 {
             return;
         }
-        let dst_w = (cols * 2).max(1);
-        let dst_h = (avail_rows * 4).max(1);
-        let stride_x = (width / dst_w).max(1);
-        let stride_y = (height / dst_h).max(1);
-        let two_tap = stride_x > 1 || stride_y > 1;
-        let dx_off = stride_x / 2;
-        let dy_off = stride_y / 2;
-        let max_x = width - 1;
-        let max_y = height - 1;
+        let dst_w = (cols * 2).max(1) as u64;
+        let dst_h = (avail_rows * 4).max(1) as u64;
+        let w64 = width as u64;
+        let h64 = height as u64;
+        let max_x = (width - 1) as u64;
+        let max_y = (height - 1) as u64;
+
+        // Precompute exact subpixel-center X coordinates for every column (crisp font stems, zero blur)
+        let mut sx_lut = Vec::with_capacity(cols * 2);
+        for c in 0..(cols * 2) {
+            let sx = (((c as u64 * 2 + 1) * w64) / (dst_w * 2)).min(max_x) as usize;
+            sx_lut.push(sx);
+        }
 
         for row in 0..avail_rows {
             let dst_row = row + row_offset;
             let row_cell_base = dst_row * cols;
             let mut sy_lut = [0usize; 4];
-            let mut sy2_lut = [0usize; 4];
             for dy in 0..4 {
-                let sy = (((row * 4 + dy) as u64 * height as u64) / dst_h as u64).min(max_y as u64) as usize;
+                let sy = ((((row * 4 + dy) as u64 * 2 + 1) * h64) / (dst_h * 2)).min(max_y) as usize;
                 sy_lut[dy] = sy * width;
-                sy2_lut[dy] = (sy + dy_off).min(max_y) * width;
             }
 
             for col in 0..cols {
-                let sx0 = (((col * 2) as u64 * width as u64) / dst_w as u64).min(max_x as u64) as usize;
-                let sx1 = (((col * 2 + 1) as u64 * width as u64) / dst_w as u64).min(max_x as u64) as usize;
-                let sx0b = (sx0 + dx_off).min(max_x);
-                let sx1b = (sx1 + dx_off).min(max_x);
+                let sx0 = sx_lut[col * 2];
+                let sx1 = sx_lut[col * 2 + 1];
 
                 let mut block = [[0u8; 3]; 8];
                 let mut min_r = 255u8;
@@ -136,23 +136,9 @@ impl HybridCompositor {
 
                 for dy in 0..4 {
                     let ra = sy_lut[dy];
-                    let rb = sy2_lut[dy];
                     for dx in 0..2 {
-                        let x_a = if dx == 0 { sx0 } else { sx1 };
-                        let i1 = (ra + x_a) * 4;
-                        let (r, g, b) = if two_tap {
-                            let x_b = if dx == 0 { sx0b } else { sx1b };
-                            let i2 = (rb + x_b) * 4;
-                            if i1 + 2 < rgba.len() && i2 + 2 < rgba.len() {
-                                (
-                                    ((rgba[i1] as u16 + rgba[i2] as u16) >> 1) as u8,
-                                    ((rgba[i1 + 1] as u16 + rgba[i2 + 1] as u16) >> 1) as u8,
-                                    ((rgba[i1 + 2] as u16 + rgba[i2 + 2] as u16) >> 1) as u8,
-                                )
-                            } else {
-                                (0, 0, 0)
-                            }
-                        } else if i1 + 2 < rgba.len() {
+                        let i1 = (ra + if dx == 0 { sx0 } else { sx1 }) * 4;
+                        let (r, g, b) = if i1 + 2 < rgba.len() {
                             (rgba[i1], rgba[i1 + 1], rgba[i1 + 2])
                         } else {
                             (0, 0, 0)

@@ -72,12 +72,11 @@ pub fn install_page_bridge(webview: &WebView, mobile_ua: bool, txt_mode: bool) {
                 }}
             }} catch (_) {{}}
 
-            // Pre-hide native pixel text immediately in TXT mode (covers ::before/::after/placeholder/svg text)
-            if ({txt_flag} && document.head && !document.getElementById('__tgb_txt_style')) {{
-                const ts = document.createElement('style');
-                ts.id = '__tgb_txt_style';
-                ts.textContent = `*, *::before, *::after, ::placeholder {{ color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }} svg text, svg tspan {{ fill: transparent !important; }}`;
-                document.head.appendChild(ts);
+            // Sync text-overlay mode flag; NEVER blind PIX mode!
+            window.__tgb_txt_active = {txt_flag};
+            if (!{txt_flag}) {{
+                const ts = document.getElementById('__tgb_txt_style');
+                if (ts) ts.remove();
             }}
 
             for (const v of document.querySelectorAll('video')) {{

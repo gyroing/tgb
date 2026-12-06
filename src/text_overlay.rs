@@ -45,7 +45,7 @@ pub struct TextOverlay {
 impl TextOverlay {
     pub fn new() -> Self {
         Self {
-            enabled: true,
+            enabled: false, // Default to native PIX mode (exact-36 127-mask octant); press 't' for TXT mode
             spans: Vec::new(),
             links: Vec::new(),
         }
@@ -255,7 +255,7 @@ impl TextOverlay {
             }
             let mut cur_row = blk.r0;
             let nominal_h = (blk.r1.saturating_sub(blk.r0)).max(1);
-            let max_rows = (nominal_h + 1).min(total_rows.saturating_sub(blk.r0));
+            let max_rows = (nominal_h + 4).min(total_rows.saturating_sub(blk.r0));
             let mut placed_rows = 0usize;
 
             for para in &blk.paragraphs {
@@ -492,6 +492,7 @@ fn mark_busy(busy: &mut [bool], cols: usize, row: usize, col: usize, len: usize)
 /// Restores native Servo pixel text rendering when user toggles to PIX mode ('t').
 pub fn build_restore_pixel_mode_js() -> String {
     r#"(() => {
+        window.__tgb_txt_active = false;
         const st = document.getElementById('__tgb_txt_style');
         if (st) st.remove();
         if (document.body) void document.body.offsetHeight;
@@ -512,16 +513,12 @@ pub fn build_extract_js(txt_mode: bool) -> String {
   const txtMode = {mode_flag};
   let st = document.getElementById('__tgb_txt_style');
   if (!txtMode) {{
+    window.__tgb_txt_active = false;
     if (st) st.remove();
     return '';
   }}
-  if (!st && document.head) {{
-    st = document.createElement('style');
-    st.id = '__tgb_txt_style';
-    st.textContent = `*, *::before, *::after, ::placeholder {{ color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }} svg text, svg tspan {{ fill: transparent !important; }}`;
-    document.head.appendChild(st);
-  }}
-  if (st) st.disabled = true;
+  window.__tgb_txt_active = true;
+  if (st) st.remove();
   if (!document.body) return '';
 
   const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 390);
@@ -532,16 +529,8 @@ pub fn build_extract_js(txt_mode: bool) -> String {
 
   const out = [];
 
-  // 1. Visible image/media obstacles (text wraps beside them, never overwrites)
-  for (const m of document.querySelectorAll('img, video, canvas, picture')) {{
-    if (m.closest && m.closest('#__tgb_media_lightbox')) continue;
-    const cs = getComputedStyle(m);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
-    const r = m.getBoundingClientRect();
-    if (r.width < 22 || r.height < 22) continue;
-    if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
-    out.push(`IMG|${{pmX(r.left)}}|${{pmY(r.top)}}|${{pmX(r.right)}}|${{pmY(r.bottom)}}`);
-  }}
+  let blockCount = 0;
+  const MAX_BLOCKS = 300;
 
   const SKIP = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','LINK','SVG','IMG','VIDEO','AUDIO','CANVAS','IFRAME','OBJECT','OPTION']);
   const BLOCK_TAGS = new Set(['P','H1','H2','H3','H4','H5','H6','LI','TD','TH','DT','DD','BLOCKQUOTE','FIGCAPTION','PRE','SECTION','ARTICLE','MAIN','ASIDE','NAV','HEADER','FOOTER','DIV','UL','OL','DL','TABLE','TR','FORM','FIELDSET','BUTTON','SUMMARY']);
@@ -667,10 +656,12 @@ pub fn build_extract_js(txt_mode: bool) -> String {
     const dir = (ccs.direction === 'rtl' || scs.direction === 'rtl') ? 'R' : 'L';
     const align = ta === 'center' ? 'C' : (ta === 'right' || ta === 'end' ? 'R' : (dir === 'R' ? 'R' : 'L'));
 
+    blockCount++;
     out.push(`BLK|${{pmX(left)}}|${{pmY(top)}}|${{pmX(right)}}|${{pmY(bottom)}}|${{align}}|${{dir}}|${{fgRgb}}|${{bgRgb}}|${{encoded}}`);
   }}
 
   function walkBlock(el) {{
+    if (blockCount >= MAX_BLOCKS) return;
     if (!el || el.nodeType !== 1 || SKIP.has(el.tagName)) return;
     if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return;
     if (!isVisible(el)) return;
@@ -728,8 +719,13 @@ pub fn build_extract_js(txt_mode: bool) -> String {
     out.push(`BLK|${{pmX(r.left + 4)}}|${{pmY(r.top + 2)}}|${{pmX(r.right - 4)}}|${{pmY(r.bottom - 2)}}|${{dir}}|${{dir}}|${{fgRgb}}|${{bgRgb}}|${{clean(val)}}`);
   }}
 
-  if (st) st.disabled = false;
-  if (document.body) void document.body.offsetHeight;
+  if (window.__tgb_txt_active && document.head) {{
+    const ns = document.createElement('style');
+    ns.id = '__tgb_txt_style';
+    ns.textContent = `*, *::before, *::after, ::placeholder {{ color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }}`;
+    document.head.appendChild(ns);
+    if (document.body) void document.body.offsetHeight;
+  }}
   return out.join('\n');
 }})()"#
     )
