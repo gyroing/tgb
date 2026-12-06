@@ -11,13 +11,28 @@ use servo::{
 };
 use url::Url;
 
-/// 1-to-1 terminal cell metric mapping:
-/// 1 terminal column = 8 CSS px, 1 terminal row = 16 CSS px.
-/// Keeps mobile Termux (~50x40 -> 400x640) and desktop (~120x40 -> 960x640) cleanly proportional.
-pub fn viewport_for_term(cols: usize, view_rows: usize) -> PhysicalSize<u32> {
-    let w = ((cols as u32) * 8).clamp(320, 1280);
-    let h = ((view_rows as u32) * 16).clamp(240, 2048);
-    PhysicalSize::new(w, h)
+/// Mobile-First Responsive Viewport with True CSS Reflow Zoom:
+/// - Mobile mode (default): base CSS width = 390px (authentic phone viewport, 2x sharper on Termux!)
+/// - Desktop mode (Alt+Shift+A): base CSS width = 980..1280px
+/// - Zoom (50%..250%): scales CSS viewport width/height inversely (`base * 100 / zoom`) so EVERY image,
+///   div, card, and paragraph genuinely reflows to 100% of screen width with exact click/text coordinates!
+pub fn viewport_for_term(
+    cols: usize,
+    view_rows: usize,
+    mobile: bool,
+    zoom_pct: u16,
+) -> PhysicalSize<u32> {
+    let z = (zoom_pct as u64).clamp(50, 250);
+    let base_w: u64 = if mobile {
+        390
+    } else {
+        ((cols as u64) * 10).clamp(980, 1280)
+    };
+    let css_w = ((base_w * 100) / z).clamp(240, 1920);
+    let sub_w = (cols as u64 * 2).max(1);
+    let sub_h = (view_rows as u64 * 4).max(1);
+    let css_h = ((css_w * sub_h) / sub_w).clamp(200, 2400);
+    PhysicalSize::new(css_w as u32, css_h as u32)
 }
 
 pub fn cell_to_viewport_px(

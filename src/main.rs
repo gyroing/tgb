@@ -158,7 +158,8 @@ fn main() {
     let (mut cols, mut rows) = terminal_size();
     let mut bar_rows = if rows > 4 { 1 } else { 0 };
     let mut view_rows = rows.saturating_sub(bar_rows).max(1);
-    let mut view_size = viewport_for_term(cols, view_rows);
+    let mut mobile_ua = true; // Mobile-first default mode
+    let mut view_size = viewport_for_term(cols, view_rows, mobile_ua, 100);
 
     let frame_ready = Arc::new(AtomicBool::new(true));
     let servo = ServoBuilder::default().build();
@@ -178,7 +179,6 @@ fn main() {
 
     let mut ui_mode = UiMode::Nav;
     let mut lang = InputLang::En;
-    let mut mobile_ua = false;
 
     let mut url_buf = TextBuffer::from_str(&initial_url);
     let mut find_buf = TextBuffer::default();
@@ -234,7 +234,7 @@ fn main() {
                 rows = new_rows;
                 bar_rows = if rows > 4 { 1 } else { 0 };
                 view_rows = rows.saturating_sub(bar_rows).max(1);
-                view_size = viewport_for_term(cols, view_rows);
+                view_size = viewport_for_term(cols, view_rows, mobile_ua, engine.active_tab().zoom);
 
                 comp.resize(cols, rows);
                 comp.invalidate_full_clear();
@@ -622,41 +622,50 @@ fn main() {
                     bar_dirty = true;
                 }
                 TermEvent::ZoomIn => {
-                    let tab = engine.active_tab_mut();
-                    tab.zoom = (tab.zoom + 10).min(250);
-                    let z = tab.zoom;
-                    tab.webview.evaluate_javascript(
-                        format!("document.documentElement.style.zoom='{}%';", z),
-                        |_| {},
-                    );
+                    engine.query_scroll_y(&saved_scroll_y);
+                    let z = {
+                        let tab = engine.active_tab_mut();
+                        tab.zoom = (tab.zoom + 15).min(220);
+                        tab.zoom
+                    };
+                    view_size = viewport_for_term(cols, view_rows, mobile_ua, z);
+                    last_rgba.clear();
+                    overlay.spans.clear();
+                    overlay.links.clear();
+                    comp.invalidate_full_clear();
+                    engine.request_resize(view_size);
                     toast_msg = format!("ZOOM {}%", z);
                     need_text_sync = overlay.enabled;
-                    frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::ZoomOut => {
-                    let tab = engine.active_tab_mut();
-                    tab.zoom = tab.zoom.saturating_sub(10).max(50);
-                    let z = tab.zoom;
-                    tab.webview.evaluate_javascript(
-                        format!("document.documentElement.style.zoom='{}%';", z),
-                        |_| {},
-                    );
+                    engine.query_scroll_y(&saved_scroll_y);
+                    let z = {
+                        let tab = engine.active_tab_mut();
+                        tab.zoom = tab.zoom.saturating_sub(15).max(55);
+                        tab.zoom
+                    };
+                    view_size = viewport_for_term(cols, view_rows, mobile_ua, z);
+                    last_rgba.clear();
+                    overlay.spans.clear();
+                    overlay.links.clear();
+                    comp.invalidate_full_clear();
+                    engine.request_resize(view_size);
                     toast_msg = format!("ZOOM {}%", z);
                     need_text_sync = overlay.enabled;
-                    frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::ZoomReset => {
-                    let tab = engine.active_tab_mut();
-                    tab.zoom = 100;
-                    tab.webview.evaluate_javascript(
-                        "document.documentElement.style.zoom='100%';".to_string(),
-                        |_| {},
-                    );
+                    engine.query_scroll_y(&saved_scroll_y);
+                    engine.active_tab_mut().zoom = 100;
+                    view_size = viewport_for_term(cols, view_rows, mobile_ua, 100);
+                    last_rgba.clear();
+                    overlay.spans.clear();
+                    overlay.links.clear();
+                    comp.invalidate_full_clear();
+                    engine.request_resize(view_size);
                     toast_msg = "ZOOM 100%".to_string();
                     need_text_sync = overlay.enabled;
-                    frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::TogglePureBlack => {
@@ -664,9 +673,17 @@ fn main() {
                     bar_dirty = true;
                 }
                 TermEvent::ToggleUserAgent => {
+                    engine.query_scroll_y(&saved_scroll_y);
                     mobile_ua = !mobile_ua;
+                    view_size = viewport_for_term(cols, view_rows, mobile_ua, engine.active_tab().zoom);
                     install_page_bridge(&engine.active_tab().webview, mobile_ua);
-                    toast_msg = if mobile_ua { "UA:MOB".to_string() } else { "UA:DSK".to_string() };
+                    last_rgba.clear();
+                    overlay.spans.clear();
+                    overlay.links.clear();
+                    comp.invalidate_full_clear();
+                    engine.request_resize(view_size);
+                    toast_msg = if mobile_ua { "MODE:MOB".to_string() } else { "MODE:DSK".to_string() };
+                    need_text_sync = overlay.enabled;
                     bar_dirty = true;
                 }
                 TermEvent::CopyRealText => {
@@ -1649,7 +1666,7 @@ fn main() {
             let cur_url = &engine.active_tab().url;
             let tab_tag = format!("T{}/{}", engine.active + 1, engine.len());
             let wasm_tag = if wasm_srv.is_running() { "WASM:ON" } else { "WASM:OFF" };
-            let mode_tag = if overlay.enabled { "V31-TXT" } else { "V31-PIX" };
+            let mode_tag = if overlay.enabled { "V40-TXT" } else { "V40-PIX" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
             let extra = if toast_msg.is_empty() {
                 String::new()

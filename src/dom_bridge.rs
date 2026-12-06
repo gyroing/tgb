@@ -28,13 +28,22 @@ pub fn install_page_bridge(webview: &WebView, mobile_ua: bool) {
         r#"(() => {{
             try {{
                 Object.defineProperty(navigator, 'userAgent', {{ get: () => '{ua_str}', configurable: true }});
+                Object.defineProperty(navigator, 'maxTouchPoints', {{ get: () => 5, configurable: true }});
             }} catch (_) {{}}
+
+            if (document.head && !document.querySelector('meta[name="viewport"]')) {{
+                const mv = document.createElement('meta');
+                mv.name = 'viewport';
+                mv.content = 'width=device-width, initial-scale=1.0';
+                document.head.appendChild(mv);
+            }}
 
             if (!document.getElementById('__tgb_adblock_fit') && document.head) {{
                 const st = document.createElement('style');
                 st.id = '__tgb_adblock_fit';
                 st.textContent = `
-                  html, body {{ max-width: 100vw !important; overflow-x: hidden !important; }}
+                  html, body {{ max-width: 100vw !important; overflow-x: hidden !important; box-sizing: border-box !important; }}
+                  img, video, picture, canvas, iframe {{ max-width: 100% !important; height: auto !important; }}
                   ins.adsbygoogle, [id^="google_ads"], [id*="div-gpt-ad"], [class*="adsbygoogle"],
                   [class*="ad-banner"], [class*="ad_banner"], [class*="ad-container"], [class*="ad-slot"],
                   [class*="sponsored-"], [data-ad], [data-ad-slot], [aria-label*="advertisement" i],

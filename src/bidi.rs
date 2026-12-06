@@ -1,5 +1,7 @@
-/// Pure-Rust Persian/Arabic contextual shaper + BiDi visual reorderer for terminal UTF-8 cells.
-/// Preserves LTR order for Persian/Arabic/ASCII numbers and clean spacing between mixed RTL/LTR runs.
+/// Pure-Rust Persian/Arabic contextual shaper + BiDi visual reorderer with per-character link tagging.
+/// - Handles all Persian letters including پ چ ژ گ ک ی ۀ and Lam-Alef ligatures + ZWNJ (نیم‌فاصله)
+/// - Keeps Persian/Arabic/ASCII numbers & dates/decimals strictly LTR
+/// - Carries per-character `Option<usize>` link tags cleanly through shaping and visual reordering
 
 #[derive(Clone, Copy)]
 struct Forms {
@@ -20,6 +22,7 @@ fn forms_of(ch: char) -> Option<Forms> {
         'ب' => Forms { iso: '\u{FE8F}', fin: '\u{FE90}', ini: Some('\u{FE91}'), med: Some('\u{FE92}') },
         'پ' => Forms { iso: '\u{FB56}', fin: '\u{FB57}', ini: Some('\u{FB58}'), med: Some('\u{FB59}') },
         'ة' => Forms { iso: '\u{FE93}', fin: '\u{FE94}', ini: None, med: None },
+        'ۀ' => Forms { iso: '\u{FBA4}', fin: '\u{FBA5}', ini: None, med: None },
         'ت' => Forms { iso: '\u{FE95}', fin: '\u{FE96}', ini: Some('\u{FE97}'), med: Some('\u{FE98}') },
         'ث' => Forms { iso: '\u{FE99}', fin: '\u{FE9A}', ini: Some('\u{FE9B}'), med: Some('\u{FE9C}') },
         'ج' => Forms { iso: '\u{FE9D}', fin: '\u{FE9E}', ini: Some('\u{FE9F}'), med: Some('\u{FEA0}') },
@@ -80,9 +83,14 @@ pub fn is_rtl_char(ch: char) -> bool {
         || (0xFE70..=0xFEFF).contains(&c)
 }
 
-fn is_diacritic(ch: char) -> bool {
+fn is_ignored_mark(ch: char) -> bool {
     let c = ch as u32;
-    (0x064B..=0x065F).contains(&c) || c == 0x0670
+    (0x064B..=0x065F).contains(&c)
+        || c == 0x0670
+        || matches!(
+            c,
+            0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF
+        )
 }
 
 fn lam_alef(alef: char, prev_connects: bool) -> Option<char> {
@@ -94,45 +102,6 @@ fn lam_alef(alef: char, prev_connects: bool) -> Option<char> {
         _ => return None,
     };
     Some(if prev_connects { fin } else { iso })
-}
-
-fn shape_arabic(input: &str) -> String {
-    let chars: Vec<char> = input.chars().filter(|&c| !is_diacritic(c)).collect();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '\u{200C}' {
-            i += 1;
-            continue;
-        }
-
-        let prev_connects = i > 0 && connects_left(chars[i - 1]);
-
-        if ch == 'ل' && i + 1 < chars.len() {
-            if let Some(lig) = lam_alef(chars[i + 1], prev_connects) {
-                out.push(lig);
-                i += 2;
-                continue;
-            }
-        }
-
-        if let Some(f) = forms_of(ch) {
-            let next_joins = i + 1 < chars.len() && is_arabic_letter(chars[i + 1]);
-            let shaped = match (prev_connects, next_joins) {
-                (true, true) => f.med.unwrap_or(f.fin),
-                (true, false) => f.fin,
-                (false, true) => f.ini.unwrap_or(f.iso),
-                (false, false) => f.iso,
-            };
-            out.push(shaped);
-        } else {
-            out.push(ch);
-        }
-        i += 1;
-    }
-    out
 }
 
 fn mirror_bracket(ch: char) -> char {
@@ -151,20 +120,69 @@ fn mirror_bracket(ch: char) -> char {
     }
 }
 
-pub fn to_visual_terminal(input: &str, base_rtl: bool) -> String {
-    if !input.chars().any(is_rtl_char) {
-        return input.to_string();
+fn shape_tagged(input: &[(char, Option<usize>)]) -> Vec<(char, Option<usize>)> {
+    let chars: Vec<(char, Option<usize>)> = input
+        .iter()
+        .copied()
+        .filter(|&(c, _)| !is_ignored_mark(c))
+        .collect();
+    let mut out = Vec::with_capacity(chars.len());
+    let mut i = 0;
+
+    while i < chars.len() {
+        let (ch, tag) = chars[i];
+        if ch == '\u{200C}' {
+            i += 1;
+            continue;
+        }
+
+        let prev_connects = i > 0 && connects_left(chars[i - 1].0);
+
+        if ch == 'ل' && i + 1 < chars.len() {
+            if let Some(lig) = lam_alef(chars[i + 1].0, prev_connects) {
+                out.push((lig, tag.or(chars[i + 1].1)));
+                i += 2;
+                continue;
+            }
+        }
+
+        if let Some(f) = forms_of(ch) {
+            let next_joins = i + 1 < chars.len() && is_arabic_letter(chars[i + 1].0);
+            let shaped = match (prev_connects, next_joins) {
+                (true, true) => f.med.unwrap_or(f.fin),
+                (true, false) => f.fin,
+                (false, true) => f.ini.unwrap_or(f.iso),
+                (false, false) => f.iso,
+            };
+            out.push((shaped, tag));
+        } else {
+            out.push((ch, tag));
+        }
+        i += 1;
+    }
+    out
+}
+
+pub fn to_visual_tagged(
+    input: &[(char, Option<usize>)],
+    base_rtl: bool,
+) -> Vec<(char, Option<usize>)> {
+    if !input.iter().any(|&(c, _)| is_rtl_char(c)) {
+        return input
+            .iter()
+            .copied()
+            .filter(|&(c, _)| !is_ignored_mark(c) && c != '\u{200C}')
+            .collect();
     }
 
-    let shaped = shape_arabic(input);
+    let shaped = shape_tagged(input);
 
-    // Split into strong directional runs, isolating boundary spaces cleanly so mixed RTL/LTR never drops or doubles spaces
-    let mut runs: Vec<(bool, String)> = Vec::new();
+    let mut runs: Vec<(bool, Vec<(char, Option<usize>)>)> = Vec::new();
     let mut cur_rtl = base_rtl;
-    let mut cur = String::new();
-    let mut pending_neutral = String::new();
+    let mut cur: Vec<(char, Option<usize>)> = Vec::new();
+    let mut pending_neutral: Vec<(char, Option<usize>)> = Vec::new();
 
-    for ch in shaped.chars() {
+    for (ch, tag) in shaped {
         let strong = if is_rtl_char(ch) {
             Some(true)
         } else if ch.is_ascii_alphanumeric() || is_rtl_digit(ch) {
@@ -175,31 +193,29 @@ pub fn to_visual_terminal(input: &str, base_rtl: bool) -> String {
 
         match strong {
             None => {
-                pending_neutral.push(ch);
+                pending_neutral.push((ch, tag));
             }
             Some(dir) => {
                 if cur.is_empty() {
                     cur_rtl = dir;
                     if !pending_neutral.is_empty() {
                         if dir == base_rtl {
-                            cur.push_str(&pending_neutral);
+                            cur.append(&mut pending_neutral);
                         } else {
                             runs.push((base_rtl, std::mem::take(&mut pending_neutral)));
                         }
-                        pending_neutral.clear();
                     }
-                    cur.push(ch);
+                    cur.push((ch, tag));
                 } else if dir == cur_rtl {
-                    cur.push_str(&pending_neutral);
-                    pending_neutral.clear();
-                    cur.push(ch);
+                    cur.append(&mut pending_neutral);
+                    cur.push((ch, tag));
                 } else {
                     runs.push((cur_rtl, std::mem::take(&mut cur)));
                     if !pending_neutral.is_empty() {
                         runs.push((base_rtl, std::mem::take(&mut pending_neutral)));
                     }
                     cur_rtl = dir;
-                    cur.push(ch);
+                    cur.push((ch, tag));
                 }
             }
         }
@@ -207,8 +223,7 @@ pub fn to_visual_terminal(input: &str, base_rtl: bool) -> String {
 
     if !cur.is_empty() {
         if cur_rtl == base_rtl {
-            cur.push_str(&pending_neutral);
-            pending_neutral.clear();
+            cur.append(&mut pending_neutral);
         }
         runs.push((cur_rtl, cur));
     }
@@ -220,15 +235,24 @@ pub fn to_visual_terminal(input: &str, base_rtl: bool) -> String {
         runs.reverse();
     }
 
-    let mut visual = String::with_capacity(shaped.len());
+    let mut visual = Vec::with_capacity(input.len());
     for (is_rtl, run) in runs {
         if is_rtl {
-            for ch in run.chars().rev() {
-                visual.push(mirror_bracket(ch));
+            for (ch, tag) in run.into_iter().rev() {
+                visual.push((mirror_bracket(ch), tag));
             }
         } else {
-            visual.push_str(&run);
+            visual.extend(run);
         }
     }
     visual
+}
+
+#[allow(dead_code)]
+pub fn to_visual_terminal(input: &str, base_rtl: bool) -> String {
+    let tagged: Vec<(char, Option<usize>)> = input.chars().map(|c| (c, None)).collect();
+    to_visual_tagged(&tagged, base_rtl)
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect()
 }

@@ -1,6 +1,14 @@
 use crate::bidi;
 use crate::compositor::TextSpan;
 
+#[derive(Clone, Copy, Debug)]
+struct GridRect {
+    c0: usize,
+    r0: usize,
+    c1: usize,
+    r1: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct TerminalLink {
     pub row: usize,
@@ -10,15 +18,22 @@ pub struct TerminalLink {
 }
 
 #[derive(Clone, Debug)]
-struct RowLine {
+struct WordToken {
+    text: String,
+    link_idx: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct SemanticBlock {
     c0: usize,
+    r0: usize,
     c1: usize,
-    row: usize,
+    r1: usize,
     align: char,
     base_rtl: bool,
     fg: (u8, u8, u8),
-    href: Option<String>,
-    text: String,
+    bg: Option<(u8, u8, u8)>,
+    paragraphs: Vec<Vec<WordToken>>,
 }
 
 pub struct TextOverlay {
@@ -54,8 +69,10 @@ impl TextOverlay {
         None
     }
 
-    /// Wire format per line:
-    /// `LN|x0_pm|y_pm|x1_pm|align|dir|r,g,b|href|text`
+    /// Protocol per line:
+    /// - Image obstacle: `IMG|x0_pm|y0_pm|x1_pm|y1_pm`
+    /// - Semantic block: `BLK|x0_pm|y0_pm|x1_pm|y1_pm|align|dir|fg_rgb|bg_rgb|encoded_text`
+    ///   Inline links in `encoded_text` are wrapped as `\x1e<href>\x1f<text>\x1e`; explicit `<br>` is `\x1c`.
     pub fn load_from_wire(
         &mut self,
         payload: &str,
@@ -70,23 +87,51 @@ impl TextOverlay {
         }
 
         let total_rows = row_offset + view_rows;
-        let mut lines: Vec<RowLine> = Vec::new();
+        let mut obstacles: Vec<GridRect> = Vec::new();
+        let mut blocks: Vec<SemanticBlock> = Vec::new();
+        let mut href_table: Vec<String> = Vec::new();
 
         for raw in payload.lines() {
-            let Some(rest) = raw.strip_prefix("LN|") else {
+            if let Some(rest) = raw.strip_prefix("IMG|") {
+                let mut p = rest.split('|');
+                let (Some(x0), Some(y0), Some(x1), Some(y1)) =
+                    (p.next(), p.next(), p.next(), p.next())
+                else {
+                    continue;
+                };
+                if let (Ok(x0), Ok(y0), Ok(x1), Ok(y1)) = (
+                    x0.parse::<usize>(),
+                    y0.parse::<usize>(),
+                    x1.parse::<usize>(),
+                    y1.parse::<usize>(),
+                ) {
+                    let c0 = pm_to_grid(x0, cols);
+                    let c1 = pm_to_grid(x1, cols).min(cols);
+                    let r0 = row_offset + pm_to_grid(y0, view_rows);
+                    let r1 = (row_offset + pm_to_grid(y1, view_rows)).min(total_rows);
+                    if c1 > c0 && r1 > r0 {
+                        obstacles.push(GridRect { c0, r0, c1, r1 });
+                    }
+                }
+                continue;
+            }
+
+            let Some(rest) = raw.strip_prefix("BLK|") else {
                 continue;
             };
-            let mut p = rest.splitn(8, '|');
+            let mut p = rest.splitn(9, '|');
             let (
                 Some(x0_s),
-                Some(y_s),
+                Some(y0_s),
                 Some(x1_s),
+                Some(y1_s),
                 Some(align_s),
                 Some(dir_s),
-                Some(rgb_s),
-                Some(href_s),
-                Some(text_s),
+                Some(fg_s),
+                Some(bg_s),
+                Some(encoded_text),
             ) = (
+                p.next(),
                 p.next(),
                 p.next(),
                 p.next(),
@@ -100,35 +145,41 @@ impl TextOverlay {
                 continue;
             };
 
-            let (Ok(x0_pm), Ok(y_pm), Ok(x1_pm)) = (
+            let (Ok(x0), Ok(y0), Ok(x1), Ok(y1)) = (
                 x0_s.parse::<usize>(),
-                y_s.parse::<usize>(),
+                y0_s.parse::<usize>(),
                 x1_s.parse::<usize>(),
+                y1_s.parse::<usize>(),
             ) else {
                 continue;
             };
 
-            let trimmed = text_s.trim();
-            if trimmed.is_empty() {
+            let paragraphs = parse_paragraphs(encoded_text, &mut href_table);
+            if paragraphs.is_empty() {
                 continue;
             }
 
-            let c0 = pm_to_grid(x0_pm, cols).min(cols.saturating_sub(1));
-            let mut c1 = pm_to_grid(x1_pm, cols).min(cols);
+            let c0 = pm_to_grid(x0, cols).min(cols.saturating_sub(1));
+            let mut c1 = pm_to_grid(x1, cols).min(cols);
             if c1 <= c0 {
                 c1 = (c0 + 1).min(cols);
             }
-            let row = (row_offset + pm_to_grid(y_pm, view_rows)).min(total_rows.saturating_sub(1));
+            let r0 = (row_offset + pm_to_grid(y0, view_rows)).min(total_rows.saturating_sub(1));
+            let r1 = (row_offset + pm_to_grid(y1, view_rows))
+                .max(r0 + 1)
+                .min(total_rows);
 
-            let mut ch_rgb = rgb_s.split(',');
-            let fg = (
-                ch_rgb.next().and_then(|v| v.parse().ok()).unwrap_or(235),
-                ch_rgb.next().and_then(|v| v.parse().ok()).unwrap_or(235),
-                ch_rgb.next().and_then(|v| v.parse().ok()).unwrap_or(235),
-            );
+            let fg = parse_rgb(fg_s).unwrap_or((235, 238, 245));
+            let bg = if bg_s == "-" || bg_s.is_empty() {
+                None
+            } else {
+                parse_rgb(bg_s)
+            };
 
-            let first_rtl = trimmed
-                .chars()
+            let first_rtl = paragraphs
+                .iter()
+                .flat_map(|par| par.iter())
+                .flat_map(|tok| tok.text.chars())
                 .find(|ch| bidi::is_rtl_char(*ch) || ch.is_ascii_alphabetic())
                 .map(bidi::is_rtl_char)
                 .unwrap_or(false);
@@ -138,152 +189,281 @@ impl TextOverlay {
                 .next()
                 .unwrap_or(if base_rtl { 'R' } else { 'L' });
 
-            let href = if href_s.is_empty() {
-                None
-            } else {
-                Some(href_s.to_string())
-            };
-
-            lines.push(RowLine {
+            blocks.push(SemanticBlock {
                 c0,
+                r0,
                 c1,
-                row,
+                r1,
                 align,
                 base_rtl,
                 fg,
-                href,
-                text: trimmed.to_string(),
+                bg,
+                paragraphs,
             });
         }
 
-        lines.sort_by(|a, b| a.row.cmp(&b.row).then_with(|| a.c0.cmp(&b.c0)));
-
-        let mut occupied = vec![false; total_rows * cols];
-
-        for ln in lines {
-            if ln.row >= total_rows {
-                continue;
-            }
-            let box_w = (ln.c1.saturating_sub(ln.c0)).max(1);
-            let words: Vec<&str> = ln.text.split_whitespace().collect();
-            if words.is_empty() {
-                continue;
-            }
-
-            let mut w_idx = 0usize;
-            let mut cur_row = ln.row;
-            let mut placed = 0usize;
-
-            while w_idx < words.len() && cur_row < total_rows && placed < 2 {
-                let (chunk_logical, next_idx) = pack_words(&words, w_idx, box_w);
-                let logical_str = if next_idx == w_idx {
-                    let s: String = words[w_idx].chars().take(box_w).collect();
-                    w_idx += 1;
-                    s
+        // Top-to-bottom, then horizontal reading order
+        blocks.sort_by(|a, b| {
+            a.r0.cmp(&b.r0).then_with(|| {
+                if a.base_rtl && b.base_rtl {
+                    b.c1.cmp(&a.c1)
                 } else {
-                    w_idx = next_idx;
-                    chunk_logical
-                };
-
-                let visual = bidi::to_visual_terminal(&logical_str, ln.base_rtl);
-                let vis_len = visual.chars().count().min(box_w);
-                if vis_len == 0 {
-                    break;
+                    a.c0.cmp(&b.c0)
                 }
+            })
+        });
 
-                let draw_col = align_col(ln.c0, box_w, vis_len, ln.align, ln.base_rtl);
-                if is_busy(&occupied, cols, cur_row, draw_col, vis_len) {
-                    cur_row += 1;
-                    placed += 1;
-                    continue;
+        let mut img_busy = vec![false; total_rows * cols];
+        for obs in &obstacles {
+            for r in obs.r0..obs.r1.min(total_rows) {
+                for c in obs.c0..obs.c1.min(cols) {
+                    img_busy[r * cols + c] = true;
                 }
+            }
+        }
+        let mut text_busy = vec![false; total_rows * cols];
 
-                mark_busy(&mut occupied, cols, cur_row, draw_col, vis_len);
+        for blk in blocks {
+            if blk.r0 >= total_rows {
+                continue;
+            }
+            let mut cur_row = blk.r0;
+            let nominal_h = (blk.r1.saturating_sub(blk.r0)).max(1);
+            let max_rows = (nominal_h + 6).min(total_rows.saturating_sub(blk.r0));
+            let mut placed_rows = 0usize;
 
-                if let Some(ref href) = ln.href {
-                    self.links.push(TerminalLink {
+            for para in &blk.paragraphs {
+                let mut t_idx = 0usize;
+                while t_idx < para.len() && cur_row < total_rows && placed_rows < max_rows {
+                    let Some((seg_c0, seg_c1)) =
+                        widest_free_segment(&img_busy, &text_busy, cols, cur_row, blk.c0, blk.c1)
+                    else {
+                        cur_row += 1;
+                        continue;
+                    };
+
+                    let seg_w = seg_c1 - seg_c0;
+                    if seg_w < 2 {
+                        cur_row += 1;
+                        continue;
+                    }
+
+                    // Pack logical words that fit inside seg_w columns
+                    let (tagged_logical, next_idx) = pack_line_tagged(para, t_idx, seg_w);
+                    t_idx = next_idx;
+                    if tagged_logical.is_empty() {
+                        break;
+                    }
+
+                    // Run exact Persian contextual shaping + BiDi WITH per-character link tags
+                    let visual_tagged = bidi::to_visual_tagged(&tagged_logical, blk.base_rtl);
+                    let vis_len = visual_tagged.len().min(seg_w);
+                    if vis_len == 0 {
+                        cur_row += 1;
+                        continue;
+                    }
+
+                    let draw_col = align_col(seg_c0, seg_w, vis_len, blk.align, blk.base_rtl);
+
+                    // Record exact per-word clickable link spans after visual reordering
+                    let mut run_link: Option<usize> = None;
+                    let mut run_start: usize = draw_col;
+                    for (offset, &(_, lk)) in visual_tagged.iter().take(vis_len).enumerate() {
+                        let col = draw_col + offset;
+                        if lk != run_link {
+                            if let Some(id) = run_link {
+                                if let Some(href) = href_table.get(id) {
+                                    self.links.push(TerminalLink {
+                                        row: cur_row,
+                                        col_start: run_start,
+                                        col_end: col,
+                                        href: href.clone(),
+                                    });
+                                }
+                            }
+                            run_link = lk;
+                            run_start = col;
+                        }
+                    }
+                    if let Some(id) = run_link {
+                        if let Some(href) = href_table.get(id) {
+                            self.links.push(TerminalLink {
+                                row: cur_row,
+                                col_start: run_start,
+                                col_end: (draw_col + vis_len).min(cols),
+                                href: href.clone(),
+                            });
+                        }
+                    }
+
+                    mark_busy(&mut text_busy, cols, cur_row, draw_col, vis_len);
+                    let visual_str: String = visual_tagged
+                        .into_iter()
+                        .take(vis_len)
+                        .map(|(ch, _)| ch)
+                        .collect();
+
+                    self.spans.push(TextSpan {
+                        col: draw_col,
                         row: cur_row,
-                        col_start: draw_col,
-                        col_end: (draw_col + vis_len).min(cols),
-                        href: href.clone(),
+                        max_cols: seg_w,
+                        text: visual_str,
+                        fg: blk.fg,
+                        bg: blk.bg,
                     });
+
+                    cur_row += 1;
+                    placed_rows += 1;
                 }
-
-                self.spans.push(TextSpan {
-                    col: draw_col,
-                    row: cur_row,
-                    max_cols: box_w,
-                    text: visual,
-                    fg: ln.fg,
-                    bg: None,
-                });
-
-                cur_row += 1;
-                placed += 1;
             }
         }
     }
 }
 
-fn pm_to_grid(pm: usize, max_dim: usize) -> usize {
-    ((pm as u64 * max_dim as u64) / 10_000) as usize
+fn parse_rgb(s: &str) -> Option<(u8, u8, u8)> {
+    let mut it = s.split(',');
+    let r = it.next()?.parse().ok()?;
+    let g = it.next()?.parse().ok()?;
+    let b = it.next()?.parse().ok()?;
+    Some((r, g, b))
 }
 
-fn pack_words(words: &[&str], start: usize, max_cols: usize) -> (String, usize) {
-    let mut out = String::new();
+fn intern_href(table: &mut Vec<String>, href: &str) -> Option<usize> {
+    if href.is_empty() {
+        return None;
+    }
+    if let Some(pos) = table.iter().position(|h| h == href) {
+        return Some(pos);
+    }
+    let idx = table.len();
+    table.push(href.to_string());
+    Some(idx)
+}
+
+fn parse_paragraphs(encoded: &str, href_table: &mut Vec<String>) -> Vec<Vec<WordToken>> {
+    let mut paragraphs: Vec<Vec<WordToken>> = Vec::new();
+    for para_str in encoded.split('\x1c') {
+        let mut tokens: Vec<WordToken> = Vec::new();
+        let mut is_link_seg = false;
+        for seg in para_str.split('\x1e') {
+            if is_link_seg {
+                if let Some((href, txt)) = seg.split_once('\x1f') {
+                    let link_idx = intern_href(href_table, href);
+                    for w in txt.split_whitespace() {
+                        tokens.push(WordToken {
+                            text: w.to_string(),
+                            link_idx,
+                        });
+                    }
+                }
+            } else {
+                for w in seg.split_whitespace() {
+                    tokens.push(WordToken {
+                        text: w.to_string(),
+                        link_idx: None,
+                    });
+                }
+            }
+            is_link_seg = !is_link_seg;
+        }
+        if !tokens.is_empty() {
+            paragraphs.push(tokens);
+        }
+    }
+    paragraphs
+}
+
+fn pack_line_tagged(
+    tokens: &[WordToken],
+    start: usize,
+    max_cols: usize,
+) -> (Vec<(char, Option<usize>)>, usize) {
+    let mut out: Vec<(char, Option<usize>)> = Vec::new();
     let mut used = 0usize;
     let mut idx = start;
-    while idx < words.len() {
-        let w = words[idx];
-        let wl = w.chars().count();
+
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        let wl = tok.text.chars().count();
         let need = if used == 0 { wl } else { wl + 1 };
         if used + need > max_cols {
+            if used == 0 {
+                // Single word longer than available column width: wrap cleanly
+                for ch in tok.text.chars().take(max_cols) {
+                    out.push((ch, tok.link_idx));
+                }
+                return (out, idx + 1);
+            }
             break;
         }
         if used > 0 {
-            out.push(' ');
+            let sp_link = if tokens[idx - 1].link_idx == tok.link_idx {
+                tok.link_idx
+            } else {
+                None
+            };
+            out.push((' ', sp_link));
             used += 1;
         }
-        out.push_str(w);
+        for ch in tok.text.chars() {
+            out.push((ch, tok.link_idx));
+        }
         used += wl;
         idx += 1;
     }
     (out, idx)
 }
 
-fn align_col(c0: usize, box_w: usize, vis_len: usize, align: char, base_rtl: bool) -> usize {
-    if vis_len >= box_w {
-        return c0;
-    }
-    if align == 'C' {
-        c0 + (box_w - vis_len) / 2
-    } else if align == 'R' || (align != 'L' && base_rtl) {
-        c0 + (box_w - vis_len)
-    } else {
-        c0
-    }
+fn pm_to_grid(pm: usize, max_dim: usize) -> usize {
+    ((pm as u64 * max_dim as u64) / 10_000) as usize
 }
 
-fn is_busy(occupied: &[bool], cols: usize, row: usize, col: usize, len: usize) -> bool {
-    let base = row * cols;
-    let end = (col + len).min(cols);
-    for c in col..end {
-        if occupied[base + c] {
-            return true;
+fn widest_free_segment(
+    img_busy: &[bool],
+    text_busy: &[bool],
+    cols: usize,
+    row: usize,
+    c0: usize,
+    c1: usize,
+) -> Option<(usize, usize)> {
+    let start = c0.min(cols);
+    let end = c1.min(cols);
+    if end <= start {
+        return None;
+    }
+    let row_base = row * cols;
+    let mut best: Option<(usize, usize)> = None;
+    let mut cur_start: Option<usize> = None;
+
+    for c in start..end {
+        let free = !img_busy[row_base + c] && !text_busy[row_base + c];
+        if free {
+            if cur_start.is_none() {
+                cur_start = Some(c);
+            }
+        } else if let Some(s) = cur_start.take() {
+            if best.map(|(bs, be)| c - s > be - bs).unwrap_or(true) {
+                best = Some((s, c));
+            }
         }
     }
-    false
+    if let Some(s) = cur_start {
+        if best.map(|(bs, be)| end - s > be - bs).unwrap_or(true) {
+            best = Some((s, end));
+        }
+    }
+    best
 }
 
-fn mark_busy(occupied: &mut [bool], cols: usize, row: usize, col: usize, len: usize) {
+fn mark_busy(busy: &mut [bool], cols: usize, row: usize, col: usize, len: usize) {
     let base = row * cols;
     let end = (col + len).min(cols);
     for c in col..end {
-        occupied[base + c] = true;
+        busy[base + c] = true;
     }
 }
 
-/// Completely removes TXT-mode stylesheet and forces synchronous reflow so Servo renders crisp pixel text.
+/// Restores native Servo pixel text rendering when user toggles to PIX mode ('t').
 pub fn build_restore_pixel_mode_js() -> String {
     r#"(() => {
         const st = document.getElementById('__tgb_txt_style');
@@ -294,11 +474,11 @@ pub fn build_restore_pixel_mode_js() -> String {
         .to_string()
 }
 
-/// 1-to-1 Grid-Aligned Visual Line Extractor:
-/// - Normalizes text line-height to 16px (= 1 terminal row) and font-size to 13px (~8px = 1 col)
-///   so Servo's own CSS layout engine flows text around images/divs at EXACT terminal grid proportions!
-/// - Extracts per-visual-line fragments using Range.getClientRects() and merges spans cleanly without
-///   splitting Persian words or losing link targets.
+/// Semantic Block & Image-Obstacle DOM Extractor:
+/// - Never mutates page layout or line-height (zero layout shift!)
+/// - Merges inline `<span>`, `<a>`, `<b>`, `<em>`, `#text` seamlessly into coherent logical paragraphs
+/// - Encodes per-link hrefs (`\x1e<href>\x1f<text>\x1e`) and explicit `<br>` (`\x1c`)
+/// - Resolves each block's clean solid background color for crisp, noise-free typography
 pub fn build_extract_js(txt_mode: bool) -> String {
     let mode_flag = if txt_mode { "true" } else { "false" };
     format!(
@@ -318,151 +498,186 @@ pub fn build_extract_js(txt_mode: bool) -> String {
   if (st) st.disabled = true;
   if (!document.body) return '';
 
-  const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 320);
-  const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 240);
+  const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 390);
+  const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 640);
   const pmX = (v) => Math.max(0, Math.min(10000, Math.round((v / vw) * 10000)));
   const pmY = (v) => Math.max(0, Math.min(10000, Math.round((v / vh) * 10000)));
-  const cleanPipe = (s) => String(s || '').replace(/[\r\n|]+/g, ' ');
-
-  const frags = [];
-  const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  let node;
-  while ((node = w.nextNode())) {{
-    const rawVal = cleanPipe(node.nodeValue).replace(/\s+/g, ' ');
-    const txt = rawVal.trim();
-    if (!txt) continue;
-    const parent = node.parentElement;
-    if (!parent) continue;
-    if (parent.closest && parent.closest('#__tgb_media_lightbox')) continue;
-    const tag = parent.tagName;
-    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEXTAREA' || tag === 'OPTION') continue;
-    const cs = getComputedStyle(parent);
-    if (cs.visibility === 'hidden' || cs.display === 'none' || cs.opacity === '0') continue;
-
-    let rects = [];
-    try {{
-      const rg = document.createRange();
-      rg.selectNodeContents(node);
-      const list = rg.getClientRects();
-      for (let i = 0; i < list.length; i++) {{
-        if (list[i].width >= 2 && list[i].height >= 2) rects.push(list[i]);
-      }}
-    }} catch (_) {{}}
-    if (rects.length === 0) {{
-      const pr = parent.getBoundingClientRect();
-      if (pr.width >= 2 && pr.height >= 2) rects.push(pr);
-    }}
-    if (rects.length === 0) continue;
-
-    // If a single text node wraps across multiple visual lines, distribute its words across its visual rects
-    const m = (cs.color || '').match(/\d+/g) || [240, 240, 240];
-    const rgb = `${{m[0]}},${{m[1]}},${{m[2]}}`;
-    const ta = cs.textAlign || '';
-    const dir = cs.direction === 'rtl' ? 'R' : 'L';
-    const align = ta === 'center' ? 'C' : (ta === 'right' || ta === 'end' ? 'R' : (dir === 'R' ? 'R' : 'L'));
-    const aEl = parent.closest ? parent.closest('a[href]') : null;
-    const href = (aEl && aEl.href && !(aEl.getAttribute('href') || '').trim().startsWith('#')) ? cleanPipe(aEl.href) : '';
-
-    if (rects.length === 1) {{
-      const r = rects[0];
-      if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
-      frags.push({{
-        left: Math.max(0, r.left),
-        right: Math.min(vw, r.right),
-        top: Math.max(0, r.top),
-        midY: r.top + r.height * 0.5,
-        align, dir, rgb, href,
-        leadSp: rawVal.startsWith(' '),
-        trailSp: rawVal.endsWith(' '),
-        txt,
-      }});
-    }} else {{
-      const totalW = rects.reduce((s, r) => s + r.width, 0) || 1;
-      const words = txt.split(' ');
-      let wi = 0;
-      for (let ri = 0; ri < rects.length && wi < words.length; ri++) {{
-        const r = rects[ri];
-        const share = ri === rects.length - 1 ? (words.length - wi) : Math.max(1, Math.round((r.width / totalW) * words.length));
-        const chunk = words.slice(wi, wi + share).join(' ');
-        wi += share;
-        if (!chunk || r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
-        frags.push({{
-          left: Math.max(0, r.left),
-          right: Math.min(vw, r.right),
-          top: Math.max(0, r.top),
-          midY: r.top + r.height * 0.5,
-          align, dir, rgb, href,
-          leadSp: true,
-          trailSp: true,
-          txt: chunk,
-        }});
-      }}
-    }}
-  }}
-
-  // Snap & merge inline fragments on the same visual line (|dy| <= 7px, gap <= 20px)
-  frags.sort((a, b) => (a.midY - b.midY) || (a.left - b.left));
-  const merged = [];
-  for (const f of frags) {{
-    let joined = false;
-    for (let i = merged.length - 1; i >= 0 && i >= merged.length - 6; i--) {{
-      const g = merged[i];
-      if (Math.abs(g.midY - f.midY) <= 7) {{
-        const gap = Math.max(f.left - g.right, g.left - f.right);
-        // Never merge two separate links or wide-spaced nav items into one hit box
-        const sameLink = (g.href === f.href);
-        const maxGap = sameLink ? 18 : 8;
-        if (gap <= maxGap && (sameLink || (!g.href && !f.href))) {{
-          g.items.push(f);
-          g.left = Math.min(g.left, f.left);
-          g.right = Math.max(g.right, f.right);
-          g.top = Math.min(g.top, f.top);
-          joined = true;
-          break;
-        }}
-      }}
-    }}
-    if (!joined) {{
-      merged.push({{
-        left: f.left,
-        right: f.right,
-        top: f.top,
-        midY: f.midY,
-        align: f.align,
-        dir: f.dir,
-        rgb: f.rgb,
-        href: f.href,
-        items: [f],
-      }});
-    }}
-  }}
+  const clean = (s) => String(s || '').replace(/[\r\n|\x1c\x1e\x1f]+/g, ' ');
 
   const out = [];
-  for (const g of merged) {{
-    if (g.dir === 'R') g.items.sort((a, b) => b.right - a.right);
-    else g.items.sort((a, b) => a.left - b.left);
 
-    let lineText = '';
-    for (let i = 0; i < g.items.length; i++) {{
-      const cur = g.items[i];
-      if (i > 0) {{
-        const prev = g.items[i - 1];
-        const pxGap = g.dir === 'R' ? (prev.left - cur.right) : (cur.left - prev.right);
-        if (pxGap >= 3 || prev.trailSp || cur.leadSp) {{
-          lineText += ' ';
-        }}
-      }}
-      lineText += cur.txt;
-    }}
-    lineText = lineText.replace(/\s+/g, ' ').trim();
-    if (!lineText) continue;
-    out.push(`LN|${{pmX(g.left)}}|${{pmY(g.top)}}|${{pmX(g.right)}}|${{g.align}}|${{g.dir}}|${{g.rgb}}|${{g.href}}|${{lineText}}`);
+  // 1. Visible image/media obstacles (text wraps beside them, never overwrites)
+  for (const m of document.querySelectorAll('img, video, canvas, picture')) {{
+    if (m.closest && m.closest('#__tgb_media_lightbox')) continue;
+    const cs = getComputedStyle(m);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
+    const r = m.getBoundingClientRect();
+    if (r.width < 22 || r.height < 22) continue;
+    if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+    out.push(`IMG|${{pmX(r.left)}}|${{pmY(r.top)}}|${{pmX(r.right)}}|${{pmY(r.bottom)}}`);
   }}
 
-  // Form inputs & textareas
-  const inputs = document.querySelectorAll('input, textarea');
+  const SKIP = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','LINK','SVG','IMG','VIDEO','AUDIO','CANVAS','IFRAME','OBJECT','OPTION']);
+  const BLOCK_TAGS = new Set(['P','H1','H2','H3','H4','H5','H6','LI','TD','TH','DT','DD','BLOCKQUOTE','FIGCAPTION','PRE','SECTION','ARTICLE','MAIN','ASIDE','NAV','HEADER','FOOTER','DIV','UL','OL','DL','TABLE','TR','FORM','FIELDSET','BUTTON','SUMMARY']);
+  const INLINE_TAGS = new Set(['A','SPAN','B','STRONG','EM','I','SMALL','MARK','CODE','SUP','SUB','ABBR','TIME','CITE','Q','S','U','DEL','INS','LABEL','FONT']);
+
+  function isBlockEl(el) {{
+    if (!el || el.nodeType !== 1) return false;
+    const d = getComputedStyle(el).display || '';
+    if (INLINE_TAGS.has(el.tagName)) {{
+      return d === 'block' || d === 'flex' || d === 'grid' || d === 'list-item';
+    }}
+    if (BLOCK_TAGS.has(el.tagName)) return true;
+    return d === 'block' || d === 'list-item' || d === 'table-cell' || d === 'flex' || d === 'grid' || d === 'flow-root';
+  }}
+
+  function isVisible(el) {{
+    if (!el || el.id === '__tgb_media_lightbox') return false;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) return false;
+    return true;
+  }}
+
+  function resolveBg(el) {{
+    let p = el;
+    while (p && p.nodeType === 1) {{
+      const cs = getComputedStyle(p);
+      if (cs.backgroundImage && cs.backgroundImage !== 'none') return '-';
+      const m = (cs.backgroundColor || '').match(/[\d.]+/g);
+      if (m && m.length >= 3) {{
+        const a = m.length >= 4 ? parseFloat(m[3]) : 1;
+        if (a > 0.25) return `${{Math.round(m[0])}},${{Math.round(m[1])}},${{Math.round(m[2])}}`;
+      }}
+      p = p.parentElement;
+    }}
+    return '-';
+  }}
+
+  function serializeInline(node, activeHref) {{
+    if (node.nodeType === 3) {{
+      const s = clean(node.nodeValue).replace(/\s+/g, ' ');
+      if (!s) return '';
+      if (activeHref && s.trim()) return `\x1e${{clean(activeHref)}}\x1f${{s}}\x1e`;
+      return s;
+    }}
+    if (node.nodeType !== 1 || SKIP.has(node.tagName)) return '';
+    if (node.tagName === 'BR') return '\x1c';
+    const cs = getComputedStyle(node);
+    if (cs.display === 'none' || cs.visibility === 'hidden') return '';
+    let href = activeHref;
+    if (node.tagName === 'A' && node.href) {{
+      const raw = (node.getAttribute('href') || '').trim();
+      if (raw && !raw.startsWith('#') && !raw.toLowerCase().startsWith('javascript:')) {{
+        href = node.href;
+      }}
+    }}
+    let acc = '';
+    for (const ch of node.childNodes) {{
+      acc += serializeInline(ch, href);
+    }}
+    return acc;
+  }}
+
+  function emitRun(container, runNodes) {{
+    const ownA = container.closest ? container.closest('a[href]') : null;
+    const baseHref = (ownA && ownA.href && !(ownA.getAttribute('href') || '').trim().startsWith('#')) ? ownA.href : '';
+
+    let encoded = '';
+    let minL = Infinity, maxR = -Infinity, minT = Infinity, maxB = -Infinity;
+    let sampleEl = container;
+    let lineCountEst = 1;
+
+    for (const n of runNodes) {{
+      const part = serializeInline(n, baseHref);
+      if (!part) continue;
+      encoded += part;
+      if (n.nodeType === 1) {{
+        sampleEl = n;
+        const rr = n.getBoundingClientRect();
+        if (rr.width > 0 && rr.height > 0) {{
+          if (rr.left < minL) minL = rr.left;
+          if (rr.right > maxR) maxR = rr.right;
+          if (rr.top < minT) minT = rr.top;
+          if (rr.bottom > maxB) maxB = rr.bottom;
+        }}
+      }} else if (n.nodeType === 3 && (n.nodeValue || '').trim()) {{
+        try {{
+          const rg = document.createRange();
+          rg.selectNodeContents(n);
+          const rects = rg.getClientRects();
+          if (rects.length > lineCountEst) lineCountEst = rects.length;
+          const rr = rg.getBoundingClientRect();
+          if (rr.width > 0 && rr.height > 0) {{
+            if (rr.left < minL) minL = rr.left;
+            if (rr.right > maxR) maxR = rr.right;
+            if (rr.top < minT) minT = rr.top;
+            if (rr.bottom > maxB) maxB = rr.bottom;
+          }}
+        }} catch (_) {{}}
+      }}
+    }}
+
+    const plain = encoded.replace(/\x1e[^\x1f]*\x1f/g, '').replace(/[\x1e\x1c]/g, ' ').trim();
+    if (!plain) return;
+
+    const cr = container.getBoundingClientRect();
+    const isMultiLine = lineCountEst > 1 || encoded.includes('\x1c') || plain.length > 26;
+    const left = Math.max(0, isMultiLine ? cr.left : (isFinite(minL) ? Math.max(cr.left, minL) : cr.left));
+    const right = Math.min(vw, isMultiLine ? cr.right : (isFinite(maxR) ? Math.min(cr.right, maxR + 8) : cr.right));
+    const top = isFinite(minT) ? Math.max(cr.top, minT) : cr.top;
+    const bottom = isFinite(maxB) ? Math.min(cr.bottom, maxB) : cr.bottom;
+    if (right - left < 6 || bottom - top < 2) return;
+    if (bottom <= 0 || top >= vh || right <= 0 || left >= vw) return;
+
+    const ccs = getComputedStyle(container);
+    const scs = getComputedStyle(sampleEl || container);
+    const m = (ccs.color || scs.color || '').match(/\d+/g) || [240, 240, 240];
+    const fgRgb = `${{m[0]}},${{m[1]}},${{m[2]}}`;
+    const bgRgb = resolveBg(container);
+    const ta = ccs.textAlign || scs.textAlign || '';
+    const dir = (ccs.direction === 'rtl' || scs.direction === 'rtl') ? 'R' : 'L';
+    const align = ta === 'center' ? 'C' : (ta === 'right' || ta === 'end' ? 'R' : (dir === 'R' ? 'R' : 'L'));
+
+    out.push(`BLK|${{pmX(left)}}|${{pmY(top)}}|${{pmX(right)}}|${{pmY(bottom)}}|${{align}}|${{dir}}|${{fgRgb}}|${{bgRgb}}|${{encoded}}`);
+  }}
+
+  function walkBlock(el) {{
+    if (!el || el.nodeType !== 1 || SKIP.has(el.tagName)) return;
+    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return;
+    if (!isVisible(el)) return;
+
+    let run = [];
+    for (const child of el.childNodes) {{
+      if (child.nodeType === 3) {{
+        if ((child.nodeValue || '').trim() || run.length > 0) run.push(child);
+      }} else if (child.nodeType === 1) {{
+        if (SKIP.has(child.tagName)) continue;
+        const ccs = getComputedStyle(child);
+        if (ccs.display === 'none' || ccs.visibility === 'hidden') continue;
+        if (isBlockEl(child)) {{
+          if (run.length > 0) {{
+            emitRun(el, run);
+            run = [];
+          }}
+          walkBlock(child);
+        }} else {{
+          run.push(child);
+        }}
+      }}
+    }}
+    if (run.length > 0) {{
+      emitRun(el, run);
+    }}
+  }}
+
+  walkBlock(document.body);
+
+  // 2. Form inputs & textareas
   const active = document.activeElement;
-  for (const el of inputs) {{
+  for (const el of document.querySelectorAll('input, textarea')) {{
     const type = (el.type || 'text').toLowerCase();
     if (type === 'hidden' || type === 'checkbox' || type === 'radio') continue;
     const cs = getComputedStyle(el);
@@ -472,18 +687,19 @@ pub fn build_extract_js(txt_mode: bool) -> String {
     if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
     const isFocused = (el === active);
     let val = type === 'password' ? '*'.repeat((el.value || '').length) : (el.value || '');
-    let rgb = '20,20,20';
+    let fgRgb = '20,20,20';
     if (!val && el.placeholder && !isFocused) {{
       val = el.placeholder;
-      rgb = '128,128,128';
+      fgRgb = '120,120,120';
     }} else {{
       const m = (cs.color || '').match(/\d+/g) || [20, 20, 20];
-      rgb = `${{m[0]}},${{m[1]}},${{m[2]}}`;
+      fgRgb = `${{m[0]}},${{m[1]}},${{m[2]}}`;
     }}
     if (isFocused) val = val + '█';
     if (!val) continue;
     const dir = cs.direction === 'rtl' ? 'R' : 'L';
-    out.push(`LN|${{pmX(r.left + 4)}}|${{pmY(r.top + 2)}}|${{pmX(r.right - 4)}}|${{dir}}|${{dir}}|${{rgb}}||${{cleanPipe(val)}}`);
+    const bgRgb = resolveBg(el);
+    out.push(`BLK|${{pmX(r.left + 4)}}|${{pmY(r.top + 2)}}|${{pmX(r.right - 4)}}|${{pmY(r.bottom - 2)}}|${{dir}}|${{dir}}|${{fgRgb}}|${{bgRgb}}|${{clean(val)}}`);
   }}
 
   if (st) st.disabled = false;

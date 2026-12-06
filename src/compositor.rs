@@ -186,14 +186,16 @@ impl HybridCompositor {
                 let idx = span.row * self.cols + c;
                 let bg = span.bg.unwrap_or(self.back[idx].bg);
                 let mut fg = span.fg;
-                // Ensure readable contrast if text fg accidentally matches cell bg
+                // Guarantee crisp readability over any background
                 let lum_fg = (fg.0 as i32 * 3 + fg.1 as i32 * 6 + fg.2 as i32) / 10;
                 let lum_bg = (bg.0 as i32 * 3 + bg.1 as i32 * 6 + bg.2 as i32) / 10;
-                if (lum_fg - lum_bg).abs() < 32 {
-                    fg = if lum_bg < 128 { (240, 244, 250) } else { (16, 18, 24) };
+                if (lum_fg - lum_bg).abs() < 85 {
+                    fg = if lum_bg < 128 { (245, 247, 252) } else { (18, 20, 26) };
                 }
-                if has_rtl && (c & 1) == 1 {
-                    fg.2 ^= 1;
+                // Strict Termux BiDi-guard: alternate fg LSB on EVERY cell (including spaces!) in RTL spans
+                // so Android TerminalRenderer never merges two RTL cells into a double-reversed run.
+                if has_rtl {
+                    fg.2 = (fg.2 & !1) | ((c & 1) as u8);
                 }
                 self.back[idx] = Cell { ch, fg, bg };
                 c += 1;
@@ -293,7 +295,7 @@ impl HybridCompositor {
                 if cursor != Some((col, row)) {
                     let _ = write!(self.out, "\x1b[{};{}H", row + 1, col + 1);
                 }
-                if cell.ch != ' ' && last_fg != Some(cell.fg) {
+                if last_fg != Some(cell.fg) {
                     let _ = write!(
                         self.out,
                         "\x1b[38;2;{};{};{}m",
