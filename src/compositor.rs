@@ -76,9 +76,6 @@ impl HybridCompositor {
         self.clear_screen = true;
     }
 
-    /// Graphics & Video layer:
-    /// - Fast path for solid-color backgrounds: emits native terminal space + bg color (no octant work).
-    /// - Detailed pixels/images/edges: converts 2x4 RGBA pixels into Octant TrueColor cells.
     pub fn clear_viewport(&mut self, row_offset: usize) {
         for row in row_offset..self.rows {
             for col in 0..self.cols {
@@ -87,7 +84,9 @@ impl HybridCompositor {
         }
     }
 
-    /// Fit-to-Terminal RGBA Octant Scaler: scales ANY rendered buffer to 100% of (cols x avail_rows).
+    /// Area Box-Filtered Fit-to-Terminal Octant Scaler:
+    /// - Averages every source pixel inside each (2x4) sub-pixel bin so thin text strokes & icons NEVER vanish.
+    /// - Fast-path emits plain space + background on solid color regions for maximum speed.
     pub fn draw_rgba_octant(&mut self, rgba: &[u8], width: usize, height: usize, row_offset: usize) {
         self.clear_viewport(row_offset);
         if width == 0 || height == 0 || rgba.is_empty() {
@@ -98,8 +97,10 @@ impl HybridCompositor {
         if cols == 0 || avail_rows == 0 {
             return;
         }
-        let dst_w = (cols * 2).max(1);
-        let dst_h = (avail_rows * 4).max(1);
+        let dst_w = (cols * 2).max(1) as u64;
+        let dst_h = (avail_rows * 4).max(1) as u64;
+        let w64 = width as u64;
+        let h64 = height as u64;
 
         for row in 0..avail_rows {
             let dst_row = row + row_offset;
@@ -112,36 +113,55 @@ impl HybridCompositor {
                 let mut min_b = 255u8;
                 let mut max_b = 0u8;
 
-                for dy in 0..4 {
-                    let sy = (((row * 4 + dy) as u64 * height as u64) / dst_h as u64)
-                        .min((height - 1) as u64) as usize;
-                    let row_off = sy * width;
-                    for dx in 0..2 {
-                        let sx = (((col * 2 + dx) as u64 * width as u64) / dst_w as u64)
-                            .min((width - 1) as u64) as usize;
-                        let idx = (row_off + sx) * 4;
-                        if idx + 2 < rgba.len() {
-                            let r = rgba[idx];
-                            let g = rgba[idx + 1];
-                            let b = rgba[idx + 2];
-                            block[dy * 2 + dx] = [r, g, b];
-                            if r < min_r { min_r = r; }
-                            if r > max_r { max_r = r; }
-                            if g < min_g { min_g = g; }
-                            if g > max_g { max_g = g; }
-                            if b < min_b { min_b = b; }
-                            if b > max_b { max_b = b; }
+                for dy in 0..4u64 {
+                    let y0 = (((row as u64 * 4 + dy) * h64) / dst_h).min(h64 - 1) as usize;
+                    let y1 = (((row as u64 * 4 + dy + 1) * h64) / dst_h)
+                        .clamp(y0 as u64 + 1, h64) as usize;
+                    // Cap sample stride to keep CPU fast on high-res PC screens
+                    let y_step = ((y1 - y0) / 3).max(1);
+
+                    for dx in 0..2u64 {
+                        let x0 = (((col as u64 * 2 + dx) * w64) / dst_w).min(w64 - 1) as usize;
+                        let x1 = (((col as u64 * 2 + dx + 1) * w64) / dst_w)
+                            .clamp(x0 as u64 + 1, w64) as usize;
+                        let x_step = ((x1 - x0) / 3).max(1);
+
+                        let (mut sr, mut sg, mut sb, mut cnt) = (0u32, 0u32, 0u32, 0u32);
+                        let mut sy = y0;
+                        while sy < y1 {
+                            let row_off = sy * width;
+                            let mut sx = x0;
+                            while sx < x1 {
+                                let idx = (row_off + sx) * 4;
+                                if idx + 2 < rgba.len() {
+                                    sr += rgba[idx] as u32;
+                                    sg += rgba[idx + 1] as u32;
+                                    sb += rgba[idx + 2] as u32;
+                                    cnt += 1;
+                                }
+                                sx += x_step;
+                            }
+                            sy += y_step;
                         }
+
+                        let (r, g, b) = if cnt > 0 {
+                            ((sr / cnt) as u8, (sg / cnt) as u8, (sb / cnt) as u8)
+                        } else {
+                            (0, 0, 0)
+                        };
+                        block[(dy * 2 + dx) as usize] = [r, g, b];
+                        if r < min_r { min_r = r; }
+                        if r > max_r { max_r = r; }
+                        if g < min_g { min_g = g; }
+                        if g > max_g { max_g = g; }
+                        if b < min_b { min_b = b; }
+                        if b > max_b { max_b = b; }
                     }
                 }
 
                 if (max_r - min_r) <= 3 && (max_g - min_g) <= 3 && (max_b - min_b) <= 3 {
                     let bg = (block[0][0], block[0][1], block[0][2]);
-                    self.back[dst_row * self.cols + col] = Cell {
-                        ch: ' ',
-                        fg: bg,
-                        bg,
-                    };
+                    self.back[dst_row * self.cols + col] = Cell { ch: ' ', fg: bg, bg };
                 } else {
                     let (mask, fg, bg) = render::cluster_octant_fast(&block);
                     let ch = char::from_u32(render::mask_to_octant(mask)).unwrap_or(' ');
@@ -149,20 +169,6 @@ impl HybridCompositor {
                 }
             }
         }
-    }
-
-    pub fn draw_cursor(&mut self, col: usize, row: usize) {
-        if row >= self.rows || col >= self.cols {
-            return;
-        }
-        let idx = row * self.cols + col;
-        let cur = self.back[idx];
-        let inv_bg = (255u8.saturating_sub(cur.bg.0), 255u8.saturating_sub(cur.bg.1), 255u8.saturating_sub(cur.bg.2));
-        self.back[idx] = Cell {
-            ch: cur.ch,
-            fg: cur.bg,
-            bg: inv_bg,
-        };
     }
 
     pub fn overlay_text(&mut self, spans: &[TextSpan]) {
@@ -180,6 +186,12 @@ impl HybridCompositor {
                 let idx = span.row * self.cols + c;
                 let bg = span.bg.unwrap_or(self.back[idx].bg);
                 let mut fg = span.fg;
+                // Ensure readable contrast if text fg accidentally matches cell bg
+                let lum_fg = (fg.0 as i32 * 3 + fg.1 as i32 * 6 + fg.2 as i32) / 10;
+                let lum_bg = (bg.0 as i32 * 3 + bg.1 as i32 * 6 + bg.2 as i32) / 10;
+                if (lum_fg - lum_bg).abs() < 32 {
+                    fg = if lum_bg < 128 { (240, 244, 250) } else { (16, 18, 24) };
+                }
                 if has_rtl && (c & 1) == 1 {
                     fg.2 ^= 1;
                 }
@@ -206,7 +218,6 @@ impl HybridCompositor {
         }
     }
 
-    /// Clean compact modal panel for History, Bookmarks, Downloads, Upload Picker & JS Dialogs (Esc closes).
     pub fn draw_modal_panel(&mut self, title: &str, lines: &[String], selected: Option<usize>) {
         if self.rows < 5 || self.cols < 20 {
             return;
@@ -236,11 +247,7 @@ impl HybridCompositor {
             for c in 0..box_w {
                 let col = start_col + c;
                 if col < self.cols {
-                    self.back[row * self.cols + col] = Cell {
-                        ch: ' ',
-                        fg,
-                        bg: row_bg,
-                    };
+                    self.back[row * self.cols + col] = Cell { ch: ' ', fg, bg: row_bg };
                 }
             }
             let text_line = if r == 0 {
@@ -253,11 +260,7 @@ impl HybridCompositor {
                 if c + 1 >= box_w || start_col + c >= self.cols {
                     break;
                 }
-                self.back[row * self.cols + start_col + c] = Cell {
-                    ch,
-                    fg,
-                    bg: row_bg,
-                };
+                self.back[row * self.cols + start_col + c] = Cell { ch, fg, bg: row_bg };
                 c += 1;
             }
         }

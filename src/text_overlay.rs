@@ -10,7 +10,7 @@ pub struct TerminalLink {
 }
 
 #[derive(Clone, Debug)]
-struct VisualLine {
+struct RowLine {
     c0: usize,
     c1: usize,
     row: usize,
@@ -54,7 +54,7 @@ impl TextOverlay {
         None
     }
 
-    /// Protocol per line:
+    /// Wire format per line:
     /// `LN|x0_pm|y_pm|x1_pm|align|dir|r,g,b|href|text`
     pub fn load_from_wire(
         &mut self,
@@ -70,7 +70,7 @@ impl TextOverlay {
         }
 
         let total_rows = row_offset + view_rows;
-        let mut lines: Vec<VisualLine> = Vec::new();
+        let mut lines: Vec<RowLine> = Vec::new();
 
         for raw in payload.lines() {
             let Some(rest) = raw.strip_prefix("LN|") else {
@@ -144,7 +144,7 @@ impl TextOverlay {
                 Some(href_s.to_string())
             };
 
-            lines.push(VisualLine {
+            lines.push(RowLine {
                 c0,
                 c1,
                 row,
@@ -172,9 +172,9 @@ impl TextOverlay {
 
             let mut w_idx = 0usize;
             let mut cur_row = ln.row;
-            let mut wrapped = 0usize;
+            let mut placed = 0usize;
 
-            while w_idx < words.len() && cur_row < total_rows && wrapped < 3 {
+            while w_idx < words.len() && cur_row < total_rows && placed < 2 {
                 let (chunk_logical, next_idx) = pack_words(&words, w_idx, box_w);
                 let logical_str = if next_idx == w_idx {
                     let s: String = words[w_idx].chars().take(box_w).collect();
@@ -192,9 +192,9 @@ impl TextOverlay {
                 }
 
                 let draw_col = align_col(ln.c0, box_w, vis_len, ln.align, ln.base_rtl);
-                if is_row_range_busy(&occupied, cols, cur_row, draw_col, vis_len) {
+                if is_busy(&occupied, cols, cur_row, draw_col, vis_len) {
                     cur_row += 1;
-                    wrapped += 1;
+                    placed += 1;
                     continue;
                 }
 
@@ -219,7 +219,7 @@ impl TextOverlay {
                 });
 
                 cur_row += 1;
-                wrapped += 1;
+                placed += 1;
             }
         }
     }
@@ -264,7 +264,7 @@ fn align_col(c0: usize, box_w: usize, vis_len: usize, align: char, base_rtl: boo
     }
 }
 
-fn is_row_range_busy(occupied: &[bool], cols: usize, row: usize, col: usize, len: usize) -> bool {
+fn is_busy(occupied: &[bool], cols: usize, row: usize, col: usize, len: usize) -> bool {
     let base = row * cols;
     let end = (col + len).min(cols);
     for c in col..end {
@@ -283,36 +283,52 @@ fn mark_busy(occupied: &mut [bool], cols: usize, row: usize, col: usize, len: us
     }
 }
 
-/// Explicitly restores native Servo pixel text rendering when user toggles to PIX mode ('t').
-pub fn build_restore_pixel_text_js() -> String {
+/// Completely removes TXT-mode stylesheet and forces synchronous reflow so Servo renders crisp pixel text.
+pub fn build_restore_pixel_mode_js() -> String {
     r#"(() => {
-        const st = document.getElementById('__tgb_hide_text');
-        if (st) st.disabled = true;
+        const st = document.getElementById('__tgb_txt_style');
+        if (st) st.remove();
+        if (document.body) void document.body.offsetHeight;
+        return 'PIX_OK';
     })()"#
         .to_string()
 }
 
-/// Visual-Line DOM Extractor:
-/// - Collects visible text nodes with their exact Range bounding boxes
-/// - Groups fragments on the SAME visual line (|dy| <= 6px and same block/column) and merges them
-///   in true reading order (RTL right-to-left, LTR left-to-right), eliminating span/div fragmentation
-/// - Places every line at its exact viewport-normalized (x, y) coordinate
-pub fn build_extract_js(hide_in_page: bool) -> String {
-    let hide_flag = if hide_in_page { "true" } else { "false" };
+/// 1-to-1 Grid-Aligned Visual Line Extractor:
+/// - Normalizes text line-height to 16px (= 1 terminal row) and font-size to 13px (~8px = 1 col)
+///   so Servo's own CSS layout engine flows text around images/divs at EXACT terminal grid proportions!
+/// - Extracts per-visual-line fragments using Range.getClientRects() and merges spans cleanly without
+///   splitting Persian words or losing link targets.
+pub fn build_extract_js(txt_mode: bool) -> String {
+    let mode_flag = if txt_mode { "true" } else { "false" };
     format!(
         r#"(() => {{
-  const hide = {hide_flag};
-  let st = document.getElementById('__tgb_hide_text');
+  const txtMode = {mode_flag};
+  let st = document.getElementById('__tgb_txt_style');
+  if (!txtMode) {{
+    if (st) st.remove();
+    return '';
+  }}
   if (!st && document.head) {{
     st = document.createElement('style');
-    st.id = '__tgb_hide_text';
-    st.textContent = '* {{ color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }}';
+    st.id = '__tgb_txt_style';
+    st.textContent = `
+      body, p, li, td, th, dd, dt, span, a, div, h1, h2, h3, h4, h5, h6, button, label {{
+        line-height: 16px !important;
+        letter-spacing: 0px !important;
+      }}
+      * {{
+        color: transparent !important;
+        text-shadow: none !important;
+        caret-color: transparent !important;
+      }}
+    `;
     document.head.appendChild(st);
   }}
   if (st) st.disabled = true;
-  if (!hide || !document.body) return '';
+  if (!document.body) return '';
 
-  const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 360);
+  const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 320);
   const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 240);
   const pmX = (v) => Math.max(0, Math.min(10000, Math.round((v / vw) * 10000)));
   const pmY = (v) => Math.max(0, Math.min(10000, Math.round((v / vh) * 10000)));
@@ -322,7 +338,8 @@ pub fn build_extract_js(hide_in_page: bool) -> String {
   const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   let node;
   while ((node = w.nextNode())) {{
-    const txt = cleanPipe(node.nodeValue).replace(/\s+/g, ' ').trim();
+    const rawVal = cleanPipe(node.nodeValue).replace(/\s+/g, ' ');
+    const txt = rawVal.trim();
     if (!txt) continue;
     const parent = node.parentElement;
     if (!parent) continue;
@@ -332,17 +349,22 @@ pub fn build_extract_js(hide_in_page: bool) -> String {
     const cs = getComputedStyle(parent);
     if (cs.visibility === 'hidden' || cs.display === 'none' || cs.opacity === '0') continue;
 
-    let rect = null;
+    let rects = [];
     try {{
       const rg = document.createRange();
       rg.selectNodeContents(node);
-      const r = rg.getBoundingClientRect();
-      if (r.width >= 2 && r.height >= 2) rect = r;
+      const list = rg.getClientRects();
+      for (let i = 0; i < list.length; i++) {{
+        if (list[i].width >= 2 && list[i].height >= 2) rects.push(list[i]);
+      }}
     }} catch (_) {{}}
-    if (!rect) rect = parent.getBoundingClientRect();
-    if (!rect || rect.width < 2 || rect.height < 2) continue;
-    if (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) continue;
+    if (rects.length === 0) {{
+      const pr = parent.getBoundingClientRect();
+      if (pr.width >= 2 && pr.height >= 2) rects.push(pr);
+    }}
+    if (rects.length === 0) continue;
 
+    // If a single text node wraps across multiple visual lines, distribute its words across its visual rects
     const m = (cs.color || '').match(/\d+/g) || [240, 240, 240];
     const rgb = `${{m[0]}},${{m[1]}},${{m[2]}}`;
     const ta = cs.textAlign || '';
@@ -351,29 +373,53 @@ pub fn build_extract_js(hide_in_page: bool) -> String {
     const aEl = parent.closest ? parent.closest('a[href]') : null;
     const href = (aEl && aEl.href && !(aEl.getAttribute('href') || '').trim().startsWith('#')) ? cleanPipe(aEl.href) : '';
 
-    frags.push({{
-      left: Math.max(0, rect.left),
-      right: Math.min(vw, rect.right),
-      top: Math.max(0, rect.top),
-      midY: rect.top + rect.height * 0.5,
-      align,
-      dir,
-      rgb,
-      href,
-      txt,
-    }});
+    if (rects.length === 1) {{
+      const r = rects[0];
+      if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+      frags.push({{
+        left: Math.max(0, r.left),
+        right: Math.min(vw, r.right),
+        top: Math.max(0, r.top),
+        midY: r.top + r.height * 0.5,
+        align, dir, rgb, href,
+        leadSp: rawVal.startsWith(' '),
+        trailSp: rawVal.endsWith(' '),
+        txt,
+      }});
+    }} else {{
+      const totalW = rects.reduce((s, r) => s + r.width, 0) || 1;
+      const words = txt.split(' ');
+      let wi = 0;
+      for (let ri = 0; ri < rects.length && wi < words.length; ri++) {{
+        const r = rects[ri];
+        const share = ri === rects.length - 1 ? (words.length - wi) : Math.max(1, Math.round((r.width / totalW) * words.length));
+        const chunk = words.slice(wi, wi + share).join(' ');
+        wi += share;
+        if (!chunk || r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+        frags.push({{
+          left: Math.max(0, r.left),
+          right: Math.min(vw, r.right),
+          top: Math.max(0, r.top),
+          midY: r.top + r.height * 0.5,
+          align, dir, rgb, href,
+          leadSp: true,
+          trailSp: true,
+          txt: chunk,
+        }});
+      }}
+    }}
   }}
 
-  // Group fragments on the same visual line (|midY diff| <= 6px and close horizontally)
+  // Snap & merge inline fragments on the same visual line (|dy| <= 7px, gap <= 20px)
   frags.sort((a, b) => (a.midY - b.midY) || (a.left - b.left));
   const merged = [];
   for (const f of frags) {{
     let joined = false;
     for (let i = merged.length - 1; i >= 0 && i >= merged.length - 6; i--) {{
       const g = merged[i];
-      if (Math.abs(g.midY - f.midY) <= 6) {{
+      if (Math.abs(g.midY - f.midY) <= 7) {{
         const gap = Math.max(f.left - g.right, g.left - f.right);
-        if (gap <= 28) {{
+        if (gap <= 20) {{
           g.items.push(f);
           g.left = Math.min(g.left, f.left);
           g.right = Math.max(g.right, f.right);
@@ -401,15 +447,24 @@ pub fn build_extract_js(hide_in_page: bool) -> String {
 
   const out = [];
   for (const g of merged) {{
-    // Order fragments in true reading order: RTL right-to-left, LTR left-to-right
-    if (g.dir === 'R') {{
-      g.items.sort((a, b) => b.right - a.right);
-    }} else {{
-      g.items.sort((a, b) => a.left - b.left);
+    if (g.dir === 'R') g.items.sort((a, b) => b.right - a.right);
+    else g.items.sort((a, b) => a.left - b.left);
+
+    let lineText = '';
+    for (let i = 0; i < g.items.length; i++) {{
+      const cur = g.items[i];
+      if (i > 0) {{
+        const prev = g.items[i - 1];
+        const pxGap = g.dir === 'R' ? (prev.left - cur.right) : (cur.left - prev.right);
+        if (pxGap >= 3 || prev.trailSp || cur.leadSp) {{
+          lineText += ' ';
+        }}
+      }}
+      lineText += cur.txt;
     }}
-    const text = g.items.map((it) => it.txt).join(' ').replace(/\s+/g, ' ').trim();
-    if (!text) continue;
-    out.push(`LN|${{pmX(g.left)}}|${{pmY(g.top)}}|${{pmX(g.right)}}|${{g.align}}|${{g.dir}}|${{g.rgb}}|${{g.href}}|${{text}}`);
+    lineText = lineText.replace(/\s+/g, ' ').trim();
+    if (!lineText) continue;
+    out.push(`LN|${{pmX(g.left)}}|${{pmY(g.top)}}|${{pmX(g.right)}}|${{g.align}}|${{g.dir}}|${{g.rgb}}|${{g.href}}|${{lineText}}`);
   }}
 
   // Form inputs & textareas
@@ -436,10 +491,10 @@ pub fn build_extract_js(hide_in_page: bool) -> String {
     if (isFocused) val = val + '█';
     if (!val) continue;
     const dir = cs.direction === 'rtl' ? 'R' : 'L';
-    out.push(`LN|${{pmX(r.left + 4)}}|${{pmY(r.top + 4)}}|${{pmX(r.right - 4)}}|${{dir}}|${{dir}}|${{rgb}}||${{cleanPipe(val)}}`);
+    out.push(`LN|${{pmX(r.left + 4)}}|${{pmY(r.top + 2)}}|${{pmX(r.right - 4)}}|${{dir}}|${{dir}}|${{rgb}}||${{cleanPipe(val)}}`);
   }}
 
-  if (st) st.disabled = !hide;
+  if (st) st.disabled = false;
   return out.join('\n');
 }})()"#
     )

@@ -2,11 +2,41 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
 use dpi::PhysicalSize;
+use euclid::{Point2D, Rect, Size2D};
 use servo::{
-    RenderingContext, Servo, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
+    JSValue, RenderingContext, Servo, SoftwareRenderingContext, WebView, WebViewBuilder,
+    WebViewDelegate,
 };
 use url::Url;
+
+/// 1-to-1 terminal cell metric mapping:
+/// 1 terminal column = 8 CSS px, 1 terminal row = 16 CSS px.
+/// Keeps mobile Termux (~50x40 -> 400x640) and desktop (~120x40 -> 960x640) cleanly proportional.
+pub fn viewport_for_term(cols: usize, view_rows: usize) -> PhysicalSize<u32> {
+    let w = ((cols as u32) * 8).clamp(320, 1280);
+    let h = ((view_rows as u32) * 16).clamp(240, 2048);
+    PhysicalSize::new(w, h)
+}
+
+pub fn cell_to_viewport_px(
+    col: usize,
+    row: usize,
+    bar_rows: usize,
+    cols: usize,
+    view_rows: usize,
+    vp: PhysicalSize<u32>,
+) -> (usize, usize) {
+    let vr = row.saturating_sub(bar_rows);
+    let px = ((col as u64 * vp.width as u64 + vp.width as u64 / 2) / (cols as u64).max(1)) as usize;
+    let py =
+        ((vr as u64 * vp.height as u64 + vp.height as u64 / 2) / (view_rows as u64).max(1)) as usize;
+    (
+        px.min(vp.width.saturating_sub(1) as usize),
+        py.min(vp.height.saturating_sub(1) as usize),
+    )
+}
 
 pub struct TabDelegate {
     pub tab_id: u64,
@@ -34,34 +64,43 @@ pub struct BrowserTab {
     pub nav_grace_until: Instant,
 }
 
-pub struct TabManager {
+pub struct BrowserEngine {
     pub ctx: Rc<SoftwareRenderingContext>,
+    pub ctx_size: PhysicalSize<u32>,
     pub tabs: Vec<BrowserTab>,
     pub active: usize,
     next_id: u64,
     pub active_tab_id: Arc<AtomicU64>,
     pub frame_ready: Arc<AtomicBool>,
+    pub resize_started_at: Option<Instant>,
+    pub pending_restore_scroll: Option<i32>,
 }
 
-impl TabManager {
+impl BrowserEngine {
     pub fn new(
         servo: &Servo,
-        ctx: Rc<SoftwareRenderingContext>,
         initial_url: &str,
         size: PhysicalSize<u32>,
         frame_ready: Arc<AtomicBool>,
     ) -> Self {
+        let ctx = Rc::new(
+            SoftwareRenderingContext::new(size)
+                .expect("Failed to create headless software rendering context"),
+        );
         let active_tab_id = Arc::new(AtomicU64::new(1));
-        let mut mgr = Self {
+        let mut eng = Self {
             ctx,
+            ctx_size: size,
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
             active_tab_id,
             frame_ready,
+            resize_started_at: None,
+            pending_restore_scroll: None,
         };
-        mgr.new_tab(servo, initial_url, size);
-        mgr
+        eng.new_tab(servo, initial_url, size);
+        eng
     }
 
     pub fn len(&self) -> usize {
@@ -123,35 +162,49 @@ impl TabManager {
         self.sync_active_id();
     }
 
-    /// Navigate IN-PLACE on the active tab's existing WebView (zero stacked/duplicate pages).
+    /// Navigates active tab cleanly:
+    /// - Uses in-place `window.location.assign/replace` when staying on live http/https pages (zero stacked WebViews).
+    /// - Cleanly drops and replaces the WebView when transitioning from `about:blank` or across file/http schemes.
     pub fn navigate_active(
         &mut self,
-        _servo: &Servo,
+        servo: &Servo,
         new_url: &str,
         size: PhysicalSize<u32>,
         record_back: bool,
     ) {
         let old_url = self.tabs[self.active].url.clone();
         if record_back && !old_url.is_empty() && old_url != new_url && old_url != "about:blank" {
-            self.tabs[self.active].back_stack.push(old_url);
+            self.tabs[self.active].back_stack.push(old_url.clone());
             self.tabs[self.active].forward_stack.clear();
         }
-        let esc = new_url.replace('\\', "\\\\").replace('\'', "\\'");
-        let tab = &mut self.tabs[self.active];
-        tab.url = new_url.to_string();
-        tab.size = size;
-        tab.nav_grace_until = Instant::now() + Duration::from_millis(2500);
-        let js = if record_back {
-            format!("window.location.assign('{}');", esc)
+
+        let can_js_nav = (old_url.starts_with("http://") || old_url.starts_with("https://"))
+            && (new_url.starts_with("http://") || new_url.starts_with("https://"));
+
+        if can_js_nav {
+            let esc = new_url.replace('\\', "\\\\").replace('\'', "\\'");
+            let tab = &mut self.tabs[self.active];
+            tab.url = new_url.to_string();
+            tab.size = size;
+            tab.nav_grace_until = Instant::now() + Duration::from_millis(2500);
+            let js = if record_back {
+                format!("window.location.assign('{}');", esc)
+            } else {
+                format!("window.location.replace('{}');", esc)
+            };
+            tab.webview.evaluate_javascript(js, |_| {});
         } else {
-            format!("window.location.replace('{}');", esc)
-        };
-        tab.webview.evaluate_javascript(js, |_| {});
+            let tab_id = self.tabs[self.active].id;
+            let new_wv = self.build_webview(servo, tab_id, new_url, size);
+            let tab = &mut self.tabs[self.active];
+            tab.webview = new_wv;
+            tab.url = new_url.to_string();
+            tab.size = size;
+            tab.nav_grace_until = Instant::now() + Duration::from_millis(2500);
+        }
         self.sync_active_id();
     }
 
-    /// Syncs observed URL from page ONLY after navigation grace period expires,
-    /// preventing stale pre-navigation URLs from corrupting Back/Forward stacks.
     pub fn sync_observed_url(&mut self, observed: &str) -> bool {
         if observed.is_empty() || observed == "about:blank" {
             return false;
@@ -213,15 +266,95 @@ impl TabManager {
             .evaluate_javascript("window.location.reload();".to_string(), |_| {});
     }
 
-    pub fn resize_active(&mut self, size: PhysicalSize<u32>) {
+    /// Tier-1 Dynamic Resize: resizes SoftwareRenderingContext and active WebView immediately.
+    pub fn request_resize(&mut self, size: PhysicalSize<u32>) {
         self.ctx.resize(size);
+        self.ctx_size = size;
         let tab = &mut self.tabs[self.active];
         tab.webview.resize(size);
         tab.size = size;
-        tab.webview.paint();
         tab.webview.evaluate_javascript(
             "window.dispatchEvent(new Event('resize'));".to_string(),
             |_| {},
+        );
+        self.resize_started_at = Some(Instant::now());
+        self.frame_ready.store(true, Ordering::SeqCst);
+    }
+
+    /// Tier-2 Self-Healing Resize Supervisor:
+    /// On Android/Termux, when hiding the virtual keyboard grows the viewport beyond the initial
+    /// SoftwareRenderingContext allocation, `read_to_image(new_rect)` may stay `None`.
+    /// If no frame lands at `new_size` within 350ms, cleanly recreates the SoftwareRenderingContext
+    /// at the exact new full-screen size and restores the active tab URL & scroll offset.
+    pub fn heal_resize_if_stalled(
+        &mut self,
+        servo: &Servo,
+        size: PhysicalSize<u32>,
+        saved_scroll_y: i32,
+    ) -> bool {
+        let Some(started) = self.resize_started_at else {
+            return false;
+        };
+        if started.elapsed() < Duration::from_millis(350) {
+            return false;
+        }
+        self.resize_started_at = None;
+        if let Ok(fresh_ctx) = SoftwareRenderingContext::new(size) {
+            self.ctx = Rc::new(fresh_ctx);
+            self.ctx_size = size;
+            let active_idx = self.active;
+            let tab_id = self.tabs[active_idx].id;
+            let cur_url = self.tabs[active_idx].url.clone();
+            let new_wv = self.build_webview(servo, tab_id, &cur_url, size);
+            self.tabs[active_idx].webview = new_wv;
+            self.tabs[active_idx].size = size;
+            self.tabs[active_idx].nav_grace_until = Instant::now() + Duration::from_millis(2000);
+            self.pending_restore_scroll = if saved_scroll_y > 0 {
+                Some(saved_scroll_y)
+            } else {
+                None
+            };
+            self.sync_active_id();
+            self.frame_ready.store(true, Ordering::SeqCst);
+            return true;
+        }
+        false
+    }
+
+    pub fn read_frame(&mut self, size: PhysicalSize<u32>) -> Option<(Vec<u8>, usize, usize)> {
+        self.active_tab().webview.paint();
+        let rect = Rect::new(
+            Point2D::new(0, 0),
+            Size2D::new(size.width as i32, size.height as i32),
+        );
+        if let Some(img) = self.ctx.read_to_image(rect.into()) {
+            self.resize_started_at = None;
+            if let Some(sy) = self.pending_restore_scroll.take() {
+                self.active_tab().webview.evaluate_javascript(
+                    format!("window.scrollTo(0, {});", sy),
+                    |_| {},
+                );
+            }
+            return Some((
+                img.as_raw().to_vec(),
+                img.width() as usize,
+                img.height() as usize,
+            ));
+        }
+        None
+    }
+
+    pub fn query_scroll_y(&self, out_slot: &Arc<std::sync::atomic::AtomicI32>) {
+        let slot = Arc::clone(out_slot);
+        self.active_tab().webview.evaluate_javascript(
+            "String(Math.round(window.scrollY || document.documentElement.scrollTop || 0))".to_string(),
+            move |res| {
+                if let Ok(JSValue::String(s)) = res {
+                    if let Ok(v) = s.trim().parse::<i32>() {
+                        slot.store(v, Ordering::SeqCst);
+                    }
+                }
+            },
         );
     }
 
