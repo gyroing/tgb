@@ -9,7 +9,8 @@ pub struct TextOverlay {
 impl TextOverlay {
     pub fn new() -> Self {
         Self {
-            enabled: true,
+            // Unified engine text rendering by default (Servo renders crisp text; Alt+Shift+C extracts real text)
+            enabled: false,
             spans: Vec::new(),
         }
     }
@@ -85,8 +86,6 @@ impl TextOverlay {
     }
 }
 
-/// Extracts visible text nodes + <input>/<textarea> values with strict bounding-box widths
-/// so layout never breaks regardless of terminal font size.
 pub fn build_extract_js(hide_in_page: bool) -> String {
     let hide_flag = if hide_in_page { "true" } else { "false" };
     format!(
@@ -106,7 +105,6 @@ pub fn build_extract_js(hide_in_page: bool) -> String {
   const vw = window.innerWidth;
 
   if (hide && document.body) {{
-    // 1) Normal visible text nodes
     const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     let node;
     while ((node = w.nextNode())) {{
@@ -133,7 +131,6 @@ pub fn build_extract_js(hide_in_page: bool) -> String {
       out.push(`${{col}}|${{row}}|${{wcols}}|${{align}}|${{dir}}|${{rgb}}|${{txt.replace(/\|/g, ' ')}}`);
     }}
 
-    // 2) Form inputs & textareas (shows typed text + live cursor when focused)
     const inputs = document.querySelectorAll('input, textarea');
     const active = document.activeElement;
     for (const el of inputs) {{

@@ -1,6 +1,8 @@
 //! رندر ترمینالی پرسرعت با پشتیبانی از Octant (2x4)، Sextant (2x3) و Braille (2x4)
 //! شامل حالت سریع O(N) بدون تقسیم (RECIP)، حالت دقیق (--exact) و خروجی TrueColor / 256 / 16
 
+#![allow(dead_code)]
+
 pub const EMPTY_CHAR: u32 = 0x20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -299,112 +301,6 @@ pub fn apply_color(
 }
 
 #[inline]
-pub fn apply_colors_pair(
-    out: &mut Vec<u8>,
-    backend: ColorBackend,
-    last_fg: &mut ActiveColor,
-    last_bg: &mut ActiveColor,
-    fg: (u8, u8, u8),
-    bg: (u8, u8, u8),
-    need_fg: bool,
-    tol: u8,
-) {
-    match backend {
-        ColorBackend::TrueColor => {
-            let fg_chg = need_fg
-                && !matches!(
-                    *last_fg,
-                    ActiveColor::Rgb(lr, lg, lb)
-                        if lr.abs_diff(fg.0) <= tol
-                            && lg.abs_diff(fg.1) <= tol
-                            && lb.abs_diff(fg.2) <= tol
-                );
-            let bg_chg = !matches!(
-                *last_bg,
-                ActiveColor::Rgb(lr, lg, lb)
-                    if lr.abs_diff(bg.0) <= tol
-                        && lg.abs_diff(bg.1) <= tol
-                        && lb.abs_diff(bg.2) <= tol
-            );
-            if !fg_chg && !bg_chg {
-                return;
-            }
-            out.extend_from_slice(b"\x1B[");
-            if fg_chg {
-                *last_fg = ActiveColor::Rgb(fg.0, fg.1, fg.2);
-                out.extend_from_slice(b"38;2;");
-                write_u8(out, fg.0);
-                out.push(b';');
-                write_u8(out, fg.1);
-                out.push(b';');
-                write_u8(out, fg.2);
-                if bg_chg {
-                    out.push(b';');
-                }
-            }
-            if bg_chg {
-                *last_bg = ActiveColor::Rgb(bg.0, bg.1, bg.2);
-                out.extend_from_slice(b"48;2;");
-                write_u8(out, bg.0);
-                out.push(b';');
-                write_u8(out, bg.1);
-                out.push(b';');
-                write_u8(out, bg.2);
-            }
-            out.push(b'm');
-        }
-        ColorBackend::Color256 => {
-            let fi = if need_fg { rgb_to_ansi256(fg.0, fg.1, fg.2) } else { 0 };
-            let bi = rgb_to_ansi256(bg.0, bg.1, bg.2);
-            let fg_chg = need_fg && *last_fg != ActiveColor::Ansi256(fi);
-            let bg_chg = *last_bg != ActiveColor::Ansi256(bi);
-            if !fg_chg && !bg_chg {
-                return;
-            }
-            out.extend_from_slice(b"\x1B[");
-            if fg_chg {
-                *last_fg = ActiveColor::Ansi256(fi);
-                out.extend_from_slice(b"38;5;");
-                write_u8(out, fi);
-                if bg_chg {
-                    out.push(b';');
-                }
-            }
-            if bg_chg {
-                *last_bg = ActiveColor::Ansi256(bi);
-                out.extend_from_slice(b"48;5;");
-                write_u8(out, bi);
-            }
-            out.push(b'm');
-        }
-        ColorBackend::Color16 => {
-            let fi = if need_fg { rgb_to_ansi16(fg.0, fg.1, fg.2) } else { 0 };
-            let bi = rgb_to_ansi16(bg.0, bg.1, bg.2);
-            let fg_chg = need_fg && *last_fg != ActiveColor::Ansi16(fi);
-            let bg_chg = *last_bg != ActiveColor::Ansi16(bi);
-            if !fg_chg && !bg_chg {
-                return;
-            }
-            out.extend_from_slice(b"\x1B[");
-            if fg_chg {
-                *last_fg = ActiveColor::Ansi16(fi);
-                let fc = if fi < 8 { 30 + fi } else { 90 + (fi - 8) };
-                write_u8(out, fc);
-                if bg_chg {
-                    out.push(b';');
-                }
-            }
-            if bg_chg {
-                *last_bg = ActiveColor::Ansi16(bi);
-                let bc = if bi < 8 { 40 + bi } else { 100 + (bi - 8) };
-                write_u8(out, bc);
-            }
-            out.push(b'm');
-        }
-    }
-}
-
-#[inline]
 fn cluster_fast_n(px: &[[u8; 3]], n: usize) -> (u8, (u8, u8, u8), (u8, u8, u8)) {
     const RECIP: [u32; 9] = [0, 65536, 32768, 21846, 16384, 13108, 10923, 9363, 8192];
     let p0 = px[0];
@@ -506,15 +402,6 @@ pub fn cluster_braille_fast(px: &[[u8; 3]; 8]) -> (u8, (u8, u8, u8), (u8, u8, u8
 }
 
 #[inline]
-pub fn cluster_braille_exact(px: &[[u8; 3]; 8]) -> (u8, (u8, u8, u8), (u8, u8, u8)) {
-    let (mask, fg, bg) = cluster_octant_exact(px);
-    if mask.count_ones() > 4 {
-        return (!mask, bg, fg);
-    }
-    (mask, fg, bg)
-}
-
-#[inline]
 pub fn cluster_octant_exact(px: &[[u8; 3]; 8]) -> (u8, (u8, u8, u8), (u8, u8, u8)) {
     const INV420: [u64; 8] = [0, 420, 210, 140, 105, 84, 70, 60];
     let p0 = px[0];
@@ -554,124 +441,4 @@ pub fn cluster_octant_exact(px: &[[u8; 3]; 8]) -> (u8, (u8, u8, u8), (u8, u8, u8
         return (!best_mask, bg, fg);
     }
     (best_mask, fg, bg)
-}
-
-#[inline]
-pub fn cluster_sextant_exact(px: &[[u8; 3]; 6]) -> (u8, (u8, u8, u8), (u8, u8, u8)) {
-    const INV60: [u64; 6] = [0, 60, 30, 20, 15, 12];
-    let p0 = px[0];
-    let mut flat = true;
-    let (mut tot_r, mut tot_g, mut tot_b) = (0u64, 0u64, 0u64);
-    for p in px {
-        if *p != p0 { flat = false; }
-        tot_r += p[0] as u64; tot_g += p[1] as u64; tot_b += p[2] as u64;
-    }
-    if flat {
-        let c = (p0[0], p0[1], p0[2]);
-        return (0, c, c);
-    }
-
-    let (mut best_mask, mut best_score, mut best_s1, mut best_n1) = (0u8, 0u64, (0u64, 0u64, 0u64), 1u64);
-    for mask in 1u8..=31u8 {
-        let (mut r1, mut g1, mut b1, mut n1) = (0u64, 0u64, 0u64, 0usize);
-        let mut m = mask;
-        while m != 0 {
-            let k = m.trailing_zeros() as usize;
-            let p = px[k];
-            r1 += p[0] as u64; g1 += p[1] as u64; b1 += p[2] as u64; n1 += 1;
-            m &= m - 1;
-        }
-        let n2 = 6 - n1;
-        let (r2, g2, b2) = (tot_r - r1, tot_g - g1, tot_b - b1);
-        let score = (r1 * r1 + g1 * g1 + b1 * b1) * INV60[n1] + (r2 * r2 + g2 * g2 + b2 * b2) * INV60[n2];
-        if score > best_score {
-            best_score = score; best_mask = mask; best_s1 = (r1, g1, b1); best_n1 = n1 as u64;
-        }
-    }
-    let n2 = 6 - best_n1;
-    let fg = (((best_s1.0 + best_n1 / 2) / best_n1) as u8, ((best_s1.1 + best_n1 / 2) / best_n1) as u8, ((best_s1.2 + best_n1 / 2) / best_n1) as u8);
-    let bg = ((((tot_r - best_s1.0) + n2 / 2) / n2) as u8, (((tot_g - best_s1.1) + n2 / 2) / n2) as u8, (((tot_b - best_s1.2) + n2 / 2) / n2) as u8);
-    if fg == bg { return (0, bg, bg); }
-    (best_mask, fg, bg)
-}
-
-pub fn draw_splash(cols: i32, rows: i32, backend: ColorBackend) {
-    use std::io::Write;
-    const BIG_LOGO: &[&str] = &[
-        " ██████╗ ██╗   ██╗██████╗  ██████╗ ██╗███╗   ██╗ ██████╗ ",
-        "██╔════╝ ╚██╗ ██╔╝██╔══██╗██╔═══██╗██║████╗  ██║██╔════╝ ",
-        "██║  ███╗ ╚████╔╝ ██████╔╝██║   ██║██║██╔██╗ ██║██║  ███╗",
-        "██║   ██║  ╚██╔╝  ██╔══██╗██║   ██║██║██║╚██╗██║██║   ██║",
-        "╚██████╔╝   ██║   ██║  ██║╚██████╔╝██║██║ ╚████║╚██████╔╝",
-        " ╚═════╝    ╚═╝   ╚═╝  ╚═╝ ╚═════╝ ╚═╝╚═╝  ╚═══╝ ╚═════╝ ",
-    ];
-    const SMALL_LOGO: &[&str] = &[
-        "  ___ _   _ ___  ___ ___ _  _  ___ ",
-        r" / __| | | | _ \/ _ \_ _| \| |/ __|",
-        "| (_ | |_| |   / (_) | || .` | (_ |",
-        r" \___|\__, |_|_\\___/___|_|\_|\___|",
-        "      |___/                        ",
-    ];
-    let logo = if cols >= 60 { BIG_LOGO } else { SMALL_LOGO };
-    let sub1 = "wayland text graphic buffer";
-    let sub2 = "@gyroing : github";
-
-    let total_h = logo.len() as i32 + 3;
-    let start_y = ((rows - total_h) / 2).max(1);
-
-    let mut out = Vec::with_capacity(4096);
-    out.extend_from_slice(b"\x1B[?2026h\x1B[0m\x1B[2J\x1B[H");
-
-    let grad: &[(u8, u8, u8)] = &[
-        (137, 220, 235),
-        (116, 199, 236),
-        (137, 180, 250),
-        (180, 190, 254),
-        (203, 166, 247),
-        (245, 194, 231),
-    ];
-
-    let mut last_fg = ActiveColor::None;
-    for (idx, line) in logo.iter().enumerate() {
-        let w = line.chars().count() as i32;
-        let x = ((cols - w) / 2).max(0) as usize + 1;
-        let y = (start_y + idx as i32) as usize + 1;
-        let (r, g, b) = grad[idx % grad.len()];
-        out.extend_from_slice(b"\x1B[");
-        write_usize(&mut out, y);
-        out.push(b';');
-        write_usize(&mut out, x);
-        out.push(b'H');
-        apply_color(&mut out, backend, &mut last_fg, r, g, b, false, 0);
-        out.extend_from_slice(b"\x1B[1m");
-        out.extend_from_slice(line.as_bytes());
-    }
-
-    let y1 = (start_y + logo.len() as i32 + 1) as usize + 1;
-    let x1 = ((cols - sub1.len() as i32) / 2).max(0) as usize + 1;
-    out.extend_from_slice(b"\x1B[0m\x1B[");
-    write_usize(&mut out, y1);
-    out.push(b';');
-    write_usize(&mut out, x1);
-    out.push(b'H');
-    last_fg = ActiveColor::None;
-    apply_color(&mut out, backend, &mut last_fg, 205, 214, 244, false, 0);
-    out.extend_from_slice(sub1.as_bytes());
-
-    let y2 = (start_y + logo.len() as i32 + 2) as usize + 1;
-    let x2 = ((cols - sub2.len() as i32) / 2).max(0) as usize + 1;
-    out.extend_from_slice(b"\x1B[");
-    write_usize(&mut out, y2);
-    out.push(b';');
-    write_usize(&mut out, x2);
-    out.push(b'H');
-    last_fg = ActiveColor::None;
-    apply_color(&mut out, backend, &mut last_fg, 166, 227, 161, false, 0);
-    out.extend_from_slice(sub2.as_bytes());
-
-    out.extend_from_slice(b"\x1B[0m\x1B[?2026l");
-    let so = std::io::stdout();
-    let mut so = so.lock();
-    let _ = so.write_all(&out);
-    let _ = so.flush();
 }

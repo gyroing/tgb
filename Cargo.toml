@@ -1,7 +1,12 @@
 [package]
 name = "tgb"
-version = "0.3.0"
+version = "0.5.0"
 edition = "2021"
+
+[features]
+default = []
+# Step 3: Enable after Step 1 & Step 2 are verified on Termux and PC
+c-abi-so = []
 
 [dependencies]
 servo = { git = "https://github.com/servo/servo", rev = "34fde678" }

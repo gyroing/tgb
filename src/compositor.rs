@@ -115,7 +115,6 @@ impl HybridCompositor {
                     }
                 }
 
-                // Solid-color background fast path: skip octant clustering and render native terminal bg
                 if (max_r - min_r) <= 3 && (max_g - min_g) <= 3 && (max_b - min_b) <= 3 {
                     let bg = (block[0][0], block[0][1], block[0][2]);
                     self.back[dst_row * self.cols + col] = Cell {
@@ -132,7 +131,6 @@ impl HybridCompositor {
         }
     }
 
-    /// Real-Text layer: places crisp UTF-8 characters strictly clipped inside each element's CSS box.
     pub fn overlay_text(&mut self, spans: &[TextSpan]) {
         for span in spans {
             if span.row >= self.rows || span.col >= self.cols {
@@ -148,7 +146,6 @@ impl HybridCompositor {
                 let idx = span.row * self.cols + c;
                 let bg = span.bg.unwrap_or(self.back[idx].bg);
                 let mut fg = span.fg;
-                // Prevents Termux Canvas.drawText from re-applying Android BiDi on shaped RTL runs
                 if has_rtl && (c & 1) == 1 {
                     fg.2 ^= 1;
                 }
@@ -175,7 +172,63 @@ impl HybridCompositor {
         }
     }
 
-    /// Differential ANSI TrueColor flush — skips fg escapes for solid background spaces.
+    /// Clean compact modal panel for History, Bookmarks, Downloads, Upload Picker & JS Dialogs (Esc closes).
+    pub fn draw_modal_panel(&mut self, title: &str, lines: &[String], selected: Option<usize>) {
+        if self.rows < 5 || self.cols < 20 {
+            return;
+        }
+        let box_w = self.cols.saturating_sub(4).min(88);
+        let box_h = (lines.len() + 3).min(self.rows.saturating_sub(2)).max(4);
+        let start_col = (self.cols - box_w) / 2;
+        let start_row = ((self.rows - box_h) / 2).max(1);
+
+        let bg = (12, 14, 20);
+        let hdr_bg = (24, 34, 52);
+        let sel_bg = (36, 62, 102);
+        let fg = (235, 240, 250);
+
+        for r in 0..box_h {
+            let row = start_row + r;
+            if row >= self.rows {
+                break;
+            }
+            let row_bg = if r == 0 {
+                hdr_bg
+            } else if selected.map(|s| s + 1 == r).unwrap_or(false) {
+                sel_bg
+            } else {
+                bg
+            };
+            for c in 0..box_w {
+                let col = start_col + c;
+                if col < self.cols {
+                    self.back[row * self.cols + col] = Cell {
+                        ch: ' ',
+                        fg,
+                        bg: row_bg,
+                    };
+                }
+            }
+            let text_line = if r == 0 {
+                format!(" {}  (Enter:OK  Esc:Close)", title)
+            } else {
+                lines.get(r - 1).cloned().unwrap_or_default()
+            };
+            let mut c = 1;
+            for ch in text_line.chars() {
+                if c + 1 >= box_w || start_col + c >= self.cols {
+                    break;
+                }
+                self.back[row * self.cols + start_col + c] = Cell {
+                    ch,
+                    fg,
+                    bg: row_bg,
+                };
+                c += 1;
+            }
+        }
+    }
+
     pub fn flush(&mut self) -> io::Result<()> {
         self.out.clear();
         if self.clear_screen {

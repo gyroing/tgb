@@ -27,7 +27,6 @@ pub fn map_char(ch: char, lang: InputLang) -> char {
         return ch;
     }
     match ch {
-        // Top row digits
         '0' => '۰',
         '1' => '۱',
         '2' => '۲',
@@ -39,7 +38,6 @@ pub fn map_char(ch: char, lang: InputLang) -> char {
         '8' => '۸',
         '9' => '۹',
 
-        // Lowercase QWERTY -> Persian (ISIRI 9147 / Linux ir)
         'q' => 'ض',
         'w' => 'ص',
         'e' => 'ث',
@@ -77,7 +75,6 @@ pub fn map_char(ch: char, lang: InputLang) -> char {
         '.' => '.',
         '/' => '/',
 
-        // Shifted keys
         'H' => 'آ',
         'C' => 'ژ',
         'V' => 'ؤ',

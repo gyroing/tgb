@@ -142,7 +142,6 @@ fn mirror_bracket(ch: char) -> char {
     }
 }
 
-/// Shapes Persian/Arabic letters and converts logical string to visual LTR order for terminal cells.
 pub fn to_visual_terminal(input: &str, base_rtl: bool) -> String {
     if !input.chars().any(is_rtl_char) {
         return input.to_string();
@@ -150,7 +149,6 @@ pub fn to_visual_terminal(input: &str, base_rtl: bool) -> String {
 
     let shaped = shape_arabic(input);
 
-    // Split into directional runs: true = RTL, false = LTR
     let mut runs: Vec<(bool, String)> = Vec::new();
     let mut cur_rtl = base_rtl;
     let mut cur = String::new();
