@@ -11,11 +11,13 @@ use servo::{
 };
 use url::Url;
 
-/// Mobile-First Responsive Viewport with True CSS Reflow Zoom:
-/// - Mobile mode (default): base CSS width = 390px (authentic phone viewport, 2x sharper on Termux!)
-/// - Desktop mode (Alt+Shift+A): base CSS width = 980..1280px
-/// - Zoom (50%..250%): scales CSS viewport width/height inversely (`base * 100 / zoom`) so EVERY image,
-///   div, card, and paragraph genuinely reflows to 100% of screen width with exact click/text coordinates!
+/// True Character-Grid Proportional Viewport sent directly to Servo:
+/// - Both width AND height scale proportionally from `(cols, view_rows)` so changing Termux font size
+///   or hiding the virtual keyboard causes Servo to re-render natively at exact sharp resolution (ZERO artificial stretch!).
+/// - Mobile mode (default): 1 col = 8 CSS px, 1 row = 16 CSS px (exact 1:2 Octant cell ratio).
+///   Example: 50x45 -> 400x720 (mobile), 40x25 -> 320x400 (large font), 90x55 -> 720x880 (small font).
+/// - Desktop mode: 1 col = 14 CSS px (min 980px), height preserves exact `(cols*2):(view_rows*4)` cell ratio.
+/// - Zoom (`zoom_pct`): scales inversely (`* 100 / zoom`) so images & layout reflow cleanly.
 pub fn viewport_for_term(
     cols: usize,
     view_rows: usize,
@@ -24,14 +26,14 @@ pub fn viewport_for_term(
 ) -> PhysicalSize<u32> {
     let z = (zoom_pct as u64).clamp(50, 250);
     let base_w: u64 = if mobile {
-        390
+        ((cols as u64) * 8).clamp(320, 1280)
     } else {
-        ((cols as u64) * 10).clamp(980, 1280)
+        ((cols as u64) * 14).clamp(980, 1600)
     };
     let css_w = ((base_w * 100) / z).clamp(240, 1920);
     let sub_w = (cols as u64 * 2).max(1);
     let sub_h = (view_rows as u64 * 4).max(1);
-    let css_h = ((css_w * sub_h) / sub_w).clamp(200, 2400);
+    let css_h = ((css_w * sub_h) / sub_w).clamp(180, 2400);
     PhysicalSize::new(css_w as u32, css_h as u32)
 }
 
@@ -51,6 +53,63 @@ pub fn cell_to_viewport_px(
         px.min(vp.width.saturating_sub(1) as usize),
         py.min(vp.height.saturating_sub(1) as usize),
     )
+}
+
+/// Detects when Android SWGL leaves the bottom portion of a newly grown framebuffer unpainted after keyboard hide.
+fn bottom_strip_is_dead(rgba: &[u8], w: usize, h: usize) -> bool {
+    if w < 16 || h < 64 || rgba.len() < w * h * 4 {
+        return false;
+    }
+    // Check bottom 18% of the frame: if every sampled pixel has alpha == 0 (unpainted) OR
+    // is pure (0,0,0) while the upper half is NOT pure (0,0,0), the bottom was not rendered.
+    let y_bot_start = (h * 82) / 100;
+    let mut bot_all_zero_alpha = true;
+    let mut bot_all_black = true;
+    let step_x = (w / 16).max(1);
+    let step_y = ((h - y_bot_start) / 6).max(1);
+
+    let mut y = y_bot_start;
+    while y < h {
+        let mut x = 0;
+        while x < w {
+            let idx = (y * w + x) * 4;
+            let (r, g, b, a) = (rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]);
+            if a != 0 {
+                bot_all_zero_alpha = false;
+            }
+            if r > 4 || g > 4 || b > 4 {
+                bot_all_black = false;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+
+    if bot_all_zero_alpha {
+        return true;
+    }
+    if !bot_all_black {
+        return false;
+    }
+
+    // Bottom is all pure black; check if top 40% has bright/non-black content
+    let y_top_end = (h * 40) / 100;
+    let mut top_non_black = 0usize;
+    let mut top_total = 0usize;
+    let mut ty = 4;
+    while ty < y_top_end {
+        let mut tx = 0;
+        while tx < w {
+            let idx = (ty * w + tx) * 4;
+            if rgba[idx] > 16 || rgba[idx + 1] > 16 || rgba[idx + 2] > 16 {
+                top_non_black += 1;
+            }
+            top_total += 1;
+            tx += step_x;
+        }
+        ty += (y_top_end / 6).max(1);
+    }
+    top_total > 0 && top_non_black * 4 >= top_total
 }
 
 pub struct TabDelegate {
@@ -89,6 +148,7 @@ pub struct BrowserEngine {
     pub frame_ready: Arc<AtomicBool>,
     pub resize_started_at: Option<Instant>,
     pub pending_restore_scroll: Option<i32>,
+    pub grew_height_pending: bool,
 }
 
 impl BrowserEngine {
@@ -113,6 +173,7 @@ impl BrowserEngine {
             frame_ready,
             resize_started_at: None,
             pending_restore_scroll: None,
+            grew_height_pending: false,
         };
         eng.new_tab(servo, initial_url, size);
         eng
@@ -177,9 +238,6 @@ impl BrowserEngine {
         self.sync_active_id();
     }
 
-    /// Navigates active tab cleanly:
-    /// - Uses in-place `window.location.assign/replace` when staying on live http/https pages (zero stacked WebViews).
-    /// - Cleanly drops and replaces the WebView when transitioning from `about:blank` or across file/http schemes.
     pub fn navigate_active(
         &mut self,
         servo: &Servo,
@@ -282,25 +340,29 @@ impl BrowserEngine {
     }
 
     /// Tier-1 Dynamic Resize: resizes SoftwareRenderingContext and active WebView immediately.
+    /// Marks `grew_height_pending` when viewport height increased (e.g. Termux keyboard hidden).
     pub fn request_resize(&mut self, size: PhysicalSize<u32>) {
+        let grew_h = size.height > self.ctx_size.height + 24;
         self.ctx.resize(size);
         self.ctx_size = size;
         let tab = &mut self.tabs[self.active];
         tab.webview.resize(size);
         tab.size = size;
         tab.webview.evaluate_javascript(
-            "window.dispatchEvent(new Event('resize'));".to_string(),
+            "window.dispatchEvent(new Event('resize')); if(document.body) void document.body.offsetHeight;".to_string(),
             |_| {},
         );
         self.resize_started_at = Some(Instant::now());
+        if grew_h {
+            self.grew_height_pending = true;
+        }
         self.frame_ready.store(true, Ordering::SeqCst);
     }
 
     /// Tier-2 Self-Healing Resize Supervisor:
-    /// On Android/Termux, when hiding the virtual keyboard grows the viewport beyond the initial
-    /// SoftwareRenderingContext allocation, `read_to_image(new_rect)` may stay `None`.
-    /// If no frame lands at `new_size` within 350ms, cleanly recreates the SoftwareRenderingContext
-    /// at the exact new full-screen size and restores the active tab URL & scroll offset.
+    /// When Termux hides the virtual keyboard and height grows, Android SWGL often keeps clipping
+    /// the bottom half unpainted. If no healthy full-height frame arrives within 300ms, rebuilds
+    /// SoftwareRenderingContext + active WebView at exact full dimensions and restores scrollY!
     pub fn heal_resize_if_stalled(
         &mut self,
         servo: &Servo,
@@ -310,10 +372,11 @@ impl BrowserEngine {
         let Some(started) = self.resize_started_at else {
             return false;
         };
-        if started.elapsed() < Duration::from_millis(350) {
+        if started.elapsed() < Duration::from_millis(300) {
             return false;
         }
         self.resize_started_at = None;
+        self.grew_height_pending = false;
         if let Ok(fresh_ctx) = SoftwareRenderingContext::new(size) {
             self.ctx = Rc::new(fresh_ctx);
             self.ctx_size = size;
@@ -336,9 +399,8 @@ impl BrowserEngine {
         false
     }
 
-    /// Returns `(rgba, width, height, exact_size_matched)`.
-    /// Only clears `resize_started_at` when Servo actually painted at the EXACT requested `size`,
-    /// guaranteeing `heal_resize_if_stalled` triggers if Android SWGL keeps the old smaller buffer!
+    /// Returns `(rgba, width, height, healthy)`.
+    /// `healthy` is ONLY true when dimensions match AND (if height grew) the bottom strip is actually painted!
     pub fn read_frame(&mut self, size: PhysicalSize<u32>) -> Option<(Vec<u8>, usize, usize, bool)> {
         self.active_tab().webview.paint();
         let rect = Rect::new(
@@ -346,11 +408,15 @@ impl BrowserEngine {
             Size2D::new(size.width as i32, size.height as i32),
         );
         if let Some(img) = self.ctx.read_to_image(rect.into()) {
-            let iw = img.width();
-            let ih = img.height();
-            let exact = iw == size.width && ih == size.height;
-            if exact {
+            let iw = img.width() as usize;
+            let ih = img.height() as usize;
+            let raw = img.as_raw().to_vec();
+            let size_ok = iw == size.width as usize && ih == size.height as usize;
+            let bottom_dead = self.grew_height_pending && bottom_strip_is_dead(&raw, iw, ih);
+            let healthy = size_ok && !bottom_dead;
+            if healthy {
                 self.resize_started_at = None;
+                self.grew_height_pending = false;
                 if let Some(sy) = self.pending_restore_scroll.take() {
                     self.active_tab().webview.evaluate_javascript(
                         format!("window.scrollTo(0, {});", sy),
@@ -358,7 +424,7 @@ impl BrowserEngine {
                     );
                 }
             }
-            return Some((img.as_raw().to_vec(), iw as usize, ih as usize, exact));
+            return Some((raw, iw, ih, healthy));
         }
         None
     }

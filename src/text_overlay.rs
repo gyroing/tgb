@@ -60,6 +60,32 @@ impl TextOverlay {
         self.enabled
     }
 
+    /// Instantly shifts existing text & links vertically on scroll so text stays in lockstep
+    /// with pixels until the fresh DOM text sync arrives ~60ms later.
+    pub fn shift_vertical(&mut self, delta_rows: isize, min_row: usize, max_row: usize) {
+        if delta_rows == 0 {
+            return;
+        }
+        self.spans.retain_mut(|s| {
+            let nr = s.row as isize + delta_rows;
+            if nr >= min_row as isize && nr < max_row as isize {
+                s.row = nr as usize;
+                true
+            } else {
+                false
+            }
+        });
+        self.links.retain_mut(|lk| {
+            let nr = lk.row as isize + delta_rows;
+            if nr >= min_row as isize && nr < max_row as isize {
+                lk.row = nr as usize;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     pub fn link_at(&self, col: usize, row: usize) -> Option<&str> {
         for lk in &self.links {
             if lk.row == row && col >= lk.col_start && col < lk.col_end {
@@ -707,6 +733,7 @@ pub fn build_extract_js(txt_mode: bool) -> String {
 }})()"#
     )
 }
+
 
 fn align_col(c0: usize, box_w: usize, vis_len: usize, align: char, base_rtl: bool) -> usize {
     if vis_len >= box_w {

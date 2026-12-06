@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TermEvent {
     ToggleLang,         // Ctrl+Space ONLY (0x00 / CSI 32;5u / CSI 27;5;32~)
+    ClearLine,          // Ctrl+U (0x15) in URL/Input bars
     Escape,             // Standalone Esc
     Enter,              // CR / LF
     Backspace,          // 0x7F / 0x08
@@ -371,8 +372,12 @@ impl InputReader {
                 self.queue.push_back(TermEvent::Backspace);
                 continue;
             }
+            if b0 == 0x15 {
+                self.buf.remove(0);
+                self.queue.push_back(TermEvent::ClearLine);
+                continue;
+            }
             if b0 < 0x20 {
-                // Ignore other raw Ctrl bytes (strict Ctrl+Space discipline)
                 self.buf.remove(0);
                 continue;
             }

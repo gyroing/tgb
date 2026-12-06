@@ -3,42 +3,39 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>راهنمای مرورگر ترمینال TGB</title>
+<title>راهنمای مرورگر ترمینال TGB v4.1</title>
 <style>
-  body { margin: 0; padding: 20px; background: #000000; color: #f4f4f5; font-family: system-ui, Tahoma, sans-serif; line-height: 1.8; }
-  .box { max-width: 920px; margin: 0 auto; background: #09090b; border: 1px solid #27272a; border-radius: 10px; padding: 20px; }
-  h1, h2 { color: #ffffff; border-bottom: 1px solid #27272a; padding-bottom: 6px; }
-  table { width: 100%; border-collapse: collapse; margin: 12px 0; }
-  th, td { border: 1px solid #27272a; padding: 8px 10px; text-align: right; }
-  th { background: #18181b; }
-  kbd { background: #18181b; border: 1px solid #3f3f46; border-radius: 4px; padding: 2px 6px; direction: ltr; unicode-bidi: isolate; }
+  body { margin: 0; padding: 16px; background: #0d1117; color: #f0f6fc; font-family: system-ui, Tahoma, sans-serif; line-height: 1.8; }
+  .box { max-width: 720px; margin: 0 auto; background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 16px; }
+  h1 { color: #ffffff; border-bottom: 1px solid #30363d; padding-bottom: 6px; font-size: 20px; }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0; }
+  th, td { border: 1px solid #30363d; padding: 8px; text-align: right; }
+  th { background: #21262d; }
+  kbd { background: #21262d; border: 1px solid #484f58; border-radius: 4px; padding: 2px 6px; direction: ltr; unicode-bidi: isolate; }
 </style>
 </head>
 <body>
 <div class="box">
-  <h1>راهنمای شورت‌کات‌های مرورگر ترمینال TGB</h1>
+  <h1>شورت‌کات‌های ساده TGB (استاندارد w3m / elinks)</h1>
   <table>
-    <thead><tr><th>کلید</th><th>عملکرد</th></tr></thead>
+    <thead><tr><th>کلید ساده (حالت Nav)</th><th>عملکرد</th></tr></thead>
     <tbody>
-      <tr><td><kbd>Ctrl</kbd>+<kbd>Space</kbd></td><td>تغییر زبان ورودی (EN ↔ FA)</td></tr>
-      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> / <kbd>W</kbd></td><td>تب جدید / بستن تب فعال</td></tr>
-      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>]</kbd> / <kbd>[</kbd> (یا <kbd>→</kbd>/<kbd>←</kbd>)</td><td>تب بعدی / تب قبلی</td></tr>
-      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>1..9</kbd></td><td>سوییچ مستقیم به تب ۱ تا ۸ و آخرین تب با ۹</td></tr>
-      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> / <kbd>M</kbd></td><td>دوبلیکیت تب / بی‌صدا کردن تب</td></tr>
-      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd></td><td>آلبوم تمام‌صفحه تصاویر صفحه (فلش چپ/راست و Esc)</td></tr>
-      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd></td><td>راست‌کلیک / نمایش تمام‌صفحه موقت تصویر یا ویدیو (Esc)</td></tr>
-      <tr><td><kbd>t</kbd></td><td>سوییچ رندر بین متن ترمینالی (TXT) و پیکسلی بومی (PIX)</td></tr>
-      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd></td><td>کپی متن واقعی / کات / پیست امن</td></tr>
-      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd> / <kbd>B</kbd> / <kbd>K</kbd></td><td>تاریخچه / بوکمارک‌ها / افزودن بوکمارک</td></tr>
-      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd></td><td>نوار آدرس (پشتیبانی از https و مسیر لوکال file://)</td></tr>
-      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>&lt;</kbd> / <kbd>&gt;</kbd> / <kbd>G</kbd> / <kbd>P</kbd></td><td>Back / Forward / Reload / Stop</td></tr>
-      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>J</kbd> / <kbd>U</kbd> / <kbd>S</kbd></td><td>دانلودها / آپلود فایل / ذخیره استاندارد HTML</td></tr>
-      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd></td><td>روشن/خاموش کردن سرور وب لوکال WASM (رفع CORS)</td></tr>
-      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> / <kbd>N</kbd></td><td>جستجو در صفحه / نتیجه بعدی</td></tr>
-      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>=</kbd> / <kbd>-</kbd> / <kbd>0</kbd></td><td>زوم + / زوم - / بازنشانی زوم</td></tr>
-      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd></td><td>تغییر User-Agent (دسکتاپ ↔ موبایل)</td></tr>
-      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>F1</kbd> یا <kbd>?</kbd></td><td>باز کردن این راهنما</td></tr>
-      <tr><td><kbd>Esc</kbd></td><td>خروج سریع از پنجره‌ها و حالت تایپ</td></tr>
+      <tr><td><kbd>g</kbd> یا <kbd>o</kbd> یا لمس نوار بالا</td><td>باز کردن نوار آدرس (با انتخاب خودکار برای تایپ سریع)</td></tr>
+      <tr><td><kbd>b</kbd> یا <kbd>Backspace</kbd></td><td>بازگشت به صفحه قبل (Back)</td></tr>
+      <tr><td><kbd>f</kbd></td><td>صفحه بعد (Forward)</td></tr>
+      <tr><td><kbd>r</kbd></td><td>بارگذاری مجدد (Reload)</td></tr>
+      <tr><td><kbd>v</kbd></td><td>تغییر رندر: متن ترمینالی فارسی (TXT) ↔ پیکسلی (PIX)</td></tr>
+      <tr><td><kbd>m</kbd></td><td>تغییر حالت موبایل (MOB) ↔ دسکتاپ (DSK)</td></tr>
+      <tr><td><kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd></td><td>زوم + / زوم - / ۱۰۰٪ (Reflow واقعی)</td></tr>
+      <tr><td><kbd>t</kbd> / <kbd>w</kbd> / <kbd>[</kbd> / <kbd>]</kbd></td><td>تب جدید / بستن تب / تب قبلی / تب بعدی</td></tr>
+      <tr><td><kbd>i</kbd></td><td>آلبوم تمام‌صفحه تصاویر صفحه (فلش چپ/راست و Esc)</td></tr>
+      <tr><td><kbd>p</kbd></td><td>پخش تمام‌صفحه ویدیو صفحه (Space مکث، Esc خروج)</td></tr>
+      <tr><td><kbd>/</kbd> و <kbd>n</kbd></td><td>جستجو در صفحه و نتیجه بعدی</td></tr>
+      <tr><td><kbd>H</kbd> / <kbd>B</kbd> / <kbd>a</kbd></td><td>تاریخچه / بوکمارک‌ها / افزودن بوکمارک</td></tr>
+      <tr><td><kbd>s</kbd> / <kbd>J</kbd> / <kbd>u</kbd> / <kbd>c</kbd></td><td>ذخیره HTML / دانلودها / آپلود / کپی متن</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>Space</kbd></td><td>تغییر زبان تایپ (EN ↔ FA)</td></tr>
+      <tr><td><kbd>Esc</kbd></td><td>خروج از تایپ، بستن پنجره، آلبوم یا ویدیو</td></tr>
+      <tr><td><kbd>q</kbd></td><td>خروج تمیز از مرورگر</td></tr>
     </tbody>
   </table>
 </div>

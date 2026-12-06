@@ -14,10 +14,10 @@ pub fn js_escape(s: &str) -> String {
     out
 }
 
-/// Installs non-destructive page bridge:
-/// - ZERO color/background modifications (preserves 100% original site colors!)
-/// - Strong cosmetic AdBlocker (global & Iranian networks) + horizontal fit
-/// - Non-blocking JS dialogs & popup capture
+/// Non-destructive page bridge:
+/// - ZERO color/background modifications (preserves 100% original site colors)
+/// - Blocks unsolicited popup tabs (`window.open` no longer spawns spurious tabs!)
+/// - Mobile-ready viewport meta + responsive media max-width + strong cosmetic AdBlocker
 pub fn install_page_bridge(webview: &WebView, mobile_ua: bool) {
     let ua_str = if mobile_ua {
         "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -58,6 +58,12 @@ pub fn install_page_bridge(webview: &WebView, mobile_ua: bool) {
                 document.head.appendChild(st);
             }}
 
+            // Help HTML5 videos preload & play inline
+            for (const v of document.querySelectorAll('video')) {{
+                v.playsInline = true;
+                if (!v.preload || v.preload === 'none') v.preload = 'metadata';
+            }}
+
             if (!window.__tgb_bridge_installed) {{
                 window.__tgb_bridge_installed = true;
                 window.__tgb_queue = [];
@@ -72,17 +78,8 @@ pub fn install_page_bridge(webview: &WebView, mobile_ua: bool) {
                     window.__tgb_queue.push('DIALOG|PROMPT|' + String(msg || '').replace(/[\r\n|]/g, ' ') + '|' + String(defVal || '').replace(/[\r\n|]/g, ' '));
                     return defVal || '';
                 }};
-                window.open = (url) => {{
-                    if (url) {{
-                        try {{
-                            const abs = new URL(url, window.location.href).href;
-                            window.__tgb_queue.push('POPUP|' + abs);
-                        }} catch (_) {{
-                            window.__tgb_queue.push('POPUP|' + String(url));
-                        }}
-                    }}
-                    return null;
-                }};
+                // Block unsolicited popup tabs (zero spurious tabs!)
+                window.open = () => null;
             }}
         }})()"#
     );
@@ -137,79 +134,120 @@ pub fn smart_scroll_edge_js(to_bottom: bool) -> String {
     )
 }
 
-/// Deep multi-layer click & guaranteed banner close handler:
-/// Uses `elementsFromPoint` (including z-index overlays & Shadow DOM), calls native `.click()`,
-/// and if an `×`/close button inside a fixed/sticky banner doesn't close itself, cleanly dismisses the overlay.
+/// True Browser Nested-Element Hit-Testing & Event Dispatch:
+/// - Walks from the DEEPEST element at `(px, py)` upward to find the INNERMOST interactive target
+///   (supporting nested buttons inside cards/links, `cursor:pointer` React/Vue divs, Shadow DOM, inputs, videos, and banner close buttons).
+/// - Opens `target="_blank"` links in-place (NEVER spawns spurious tabs!).
+/// - Returns `VIDEO:<url>` if user clicks a `<video>` that Servo cannot decode natively so Rust launches the FFmpeg Octant player!
 pub fn build_deep_click_js(px: usize, py: usize) -> String {
     format!(
         r#"(() => {{
-            const primarySel = 'a[href], button, [role="button"], input, textarea, select, label, summary, [onclick], [tabindex]:not([tabindex="-1"])';
-            const closeSel = '[aria-label*="close" i], [aria-label*="dismiss" i], [title*="close" i], [class*="close" i], [class*="dismiss" i]';
-            const probes = [[{0},{1}], [{0}-4,{1}], [{0}+4,{1}], [{0},{1}-4], [{0},{1}+4], [{0}-8,{1}], [{0}+8,{1}]];
+            function deepestAt(x, y) {{
+                let el = document.elementFromPoint(x, y);
+                while (el && el.shadowRoot) {{
+                    const inner = el.shadowRoot.elementFromPoint(x, y);
+                    if (!inner || inner === el) break;
+                    el = inner;
+                }}
+                return el;
+            }}
 
-            function findTarget(sel) {{
-                for (const [qx, qy] of probes) {{
-                    const stack = document.elementsFromPoint ? document.elementsFromPoint(qx, qy) : [document.elementFromPoint(qx, qy)];
-                    for (let el of stack) {{
-                        if (!el || el.id === '__tgb_media_lightbox') continue;
-                        while (el && el.shadowRoot) {{
-                            const inner = el.shadowRoot.elementFromPoint(qx, qy);
-                            if (!inner || inner === el) break;
-                            el = inner;
-                        }}
-                        const cand = el && el.closest ? el.closest(sel) : null;
-                        if (cand) return cand;
-                    }}
+            function isInteractive(el) {{
+                if (!el || el.nodeType !== 1) return false;
+                const tag = el.tagName;
+                if (tag === 'A' && el.hasAttribute('href')) return true;
+                if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'LABEL' || tag === 'SUMMARY' || tag === 'VIDEO') return true;
+                const role = (el.getAttribute('role') || '').toLowerCase();
+                if (role === 'button' || role === 'link' || role === 'tab' || role === 'menuitem' || role === 'checkbox' || role === 'switch' || role === 'option') return true;
+                if (el.hasAttribute('onclick') || (el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1')) return true;
+                const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + String(el.className || '')).toLowerCase();
+                if (/close|dismiss/.test(lbl)) return true;
+                try {{
+                    if (getComputedStyle(el).cursor === 'pointer' && tag !== 'BODY' && tag !== 'HTML') return true;
+                }} catch (_) {{}}
+                return false;
+            }}
+
+            function findInnermostInteractive(raw) {{
+                let p = raw;
+                while (p && p !== document.body && p !== document.documentElement) {{
+                    if (isInteractive(p)) return p;
+                    p = p.parentElement || (p.getRootNode && p.getRootNode().host) || null;
                 }}
                 return null;
             }}
 
-            let hitEl = findTarget(primarySel) || findTarget(closeSel) || document.elementFromPoint({0}, {1});
-            if (!hitEl) return 'NAV';
+            let rawEl = deepestAt({0}, {1});
+            let hitEl = findInnermostInteractive(rawEl);
+            if (!hitEl) {{
+                const probes = [[{0}-5,{1}], [{0}+5,{1}], [{0},{1}-5], [{0},{1}+5]];
+                for (const [qx, qy] of probes) {{
+                    const cand = deepestAt(qx, qy);
+                    const found = findInnermostInteractive(cand);
+                    if (found) {{ rawEl = cand; hitEl = found; break; }}
+                }}
+            }}
+            if (!hitEl) hitEl = rawEl;
+            if (!hitEl) return 'NOHIT';
 
-            const protoA = hitEl.closest ? hitEl.closest('a[href^="mailto:"], a[href^="tel:"]') : null;
-            if (protoA) return 'PROTO:' + protoA.getAttribute('href');
-
-            const linkA = hitEl.closest ? hitEl.closest('a[href]') : null;
-            if (linkA && linkA.getAttribute('target') === '_blank' && linkA.href) {{
-                return 'BLANK:' + linkA.href;
+            // Video click: try native play; if Servo cannot decode (readyState===0 or error), hand off stream URL to FFmpeg player!
+            const vid = hitEl.tagName === 'VIDEO' ? hitEl : (hitEl.closest ? hitEl.closest('video') : null);
+            if (vid) {{
+                vid.playsInline = true;
+                vid.controls = true;
+                const srcEl = vid.querySelector('source[src]');
+                const vUrl = vid.currentSrc || vid.src || (srcEl ? srcEl.src : '') || '';
+                if (vid.readyState >= 2 && !vid.error) {{
+                    if (vid.paused) vid.play().catch(() => {{ vid.muted = true; vid.play().catch(() => {{}}); }});
+                    else vid.pause();
+                    return 'VIDEO_INLINE';
+                }} else if (vUrl && !vUrl.startsWith('blob:')) {{
+                    return 'VIDEO_EXT:' + vUrl;
+                }}
             }}
 
-            const fileInp = hitEl.closest ? hitEl.closest('input[type="file"]') : null;
+            const protoA = hitEl.tagName === 'A' && /^(mailto|tel):/i.test(hitEl.getAttribute('href') || '') ? hitEl : null;
+            if (protoA) return 'PROTO:' + protoA.getAttribute('href');
+
+            const fileInp = hitEl.tagName === 'INPUT' && (hitEl.type || '').toLowerCase() === 'file' ? hitEl : null;
             if (fileInp) {{ window.__tgb_file_input = fileInp; return 'UPLOAD'; }}
 
             const opts = {{bubbles:true, cancelable:true, composed:true, view:window, clientX:{0}, clientY:{1}, button:0, buttons:1}};
-            try {{ hitEl.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch(_) {{}}
-            hitEl.dispatchEvent(new MouseEvent('mousedown', opts));
+            const dispatchOn = rawEl || hitEl;
+            try {{ dispatchOn.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch(_) {{}}
+            dispatchOn.dispatchEvent(new MouseEvent('mousedown', opts));
 
-            const inp = hitEl.closest ? hitEl.closest('input, textarea, [contenteditable="true"]') : null;
-            if (inp && !['checkbox','radio','submit','button','file'].includes((inp.type||'text').toLowerCase())) {{
-                inp.focus();
-                try {{ hitEl.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch(_) {{}}
-                hitEl.dispatchEvent(new MouseEvent('mouseup', opts));
-                if (typeof inp.click === 'function') inp.click();
+            const isTextInp = (hitEl.tagName === 'TEXTAREA') || hitEl.isContentEditable
+                || (hitEl.tagName === 'INPUT' && !['checkbox','radio','submit','button','file','reset'].includes((hitEl.type || 'text').toLowerCase()));
+            if (isTextInp) {{
+                hitEl.focus();
+                try {{ dispatchOn.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch(_) {{}}
+                dispatchOn.dispatchEvent(new MouseEvent('mouseup', opts));
+                dispatchOn.dispatchEvent(new MouseEvent('click', opts));
                 return 'INPUT';
             }}
 
-            try {{ hitEl.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch(_) {{}}
-            hitEl.dispatchEvent(new MouseEvent('mouseup', opts));
+            try {{ dispatchOn.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch(_) {{}}
+            dispatchOn.dispatchEvent(new MouseEvent('mouseup', opts));
 
-            // If normal navigation link, dispatch cancellable click ONCE; only return NAVURL if SPA did not preventDefault
-            if (linkA && linkA.href) {{
-                const rawHref = (linkA.getAttribute('href') || '').trim();
+            // If innermost interactive element is an <a href>, dispatch bubbling click on rawEl;
+            // only return NAVURL if neither rawEl nor ancestors called preventDefault().
+            if (hitEl.tagName === 'A' && hitEl.href) {{
+                const rawHref = (hitEl.getAttribute('href') || '').trim();
                 const clickEv = new MouseEvent('click', opts);
-                const notCanceled = linkA.dispatchEvent(clickEv);
+                const notCanceled = dispatchOn.dispatchEvent(clickEv);
                 if (notCanceled && rawHref && !rawHref.startsWith('#') && !rawHref.toLowerCase().startsWith('javascript:')) {{
-                    return 'NAVURL:' + linkA.href;
+                    return 'NAVURL:' + hitEl.href;
                 }}
                 return 'NAV';
             }}
 
-            // Non-link buttons/controls/banners: run native .click()
-            if (typeof hitEl.click === 'function') {{
+            // Nested buttons, toggles, React/Vue cursor:pointer cards, labels, checkboxes, banner close buttons:
+            // Dispatch bubbling click on rawEl; if hitEl is a native form control/button, also call hitEl.click() if not already triggered.
+            if (typeof hitEl.click === 'function' && (hitEl.tagName === 'BUTTON' || hitEl.tagName === 'INPUT' || hitEl.tagName === 'LABEL' || hitEl.tagName === 'SUMMARY')) {{
                 hitEl.click();
             }} else {{
-                hitEl.dispatchEvent(new MouseEvent('click', opts));
+                dispatchOn.dispatchEvent(new MouseEvent('click', opts));
             }}
 
             // Guaranteed close for stubborn cookie/ad banner X buttons
@@ -234,6 +272,23 @@ pub fn build_deep_click_js(px: usize, py: usize) -> String {
         }})()"#,
         px, py
     )
+}
+
+pub fn build_video_find_js() -> String {
+    r#"(() => {
+        for (const v of document.querySelectorAll('video')) {
+            const s = v.querySelector('source[src]');
+            const u = v.currentSrc || v.src || (s ? s.src : '') || '';
+            if (u && !u.startsWith('blob:')) return u;
+        }
+        const og = document.querySelector('meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"]');
+        if (og && og.content) return og.content;
+        for (const a of document.querySelectorAll('a[href]')) {
+            if (/\.(mp4|webm|m3u8|mkv)(\?|$)/i.test(a.href)) return a.href;
+        }
+        return '';
+    })()"#
+        .to_string()
 }
 
 pub fn build_album_collect_js() -> String {
@@ -295,16 +350,17 @@ pub fn build_media_lightbox_js(px: usize, py: usize) -> String {
                 if (el) el.dispatchEvent(new MouseEvent('contextmenu', {{bubbles:true, cancelable:true, button:2, clientX:{0}, clientY:{1}}}));
                 return 'CTX';
             }}
+            if (media.tagName === 'VIDEO') {{
+                const s = media.querySelector('source[src]');
+                const u = media.currentSrc || media.src || (s ? s.src : '') || '';
+                if (u && !u.startsWith('blob:')) return 'VIDEO_EXT:' + u;
+            }}
             const old = document.getElementById('__tgb_media_lightbox');
             if (old) old.remove();
             const box = document.createElement('div');
             box.id = '__tgb_media_lightbox';
             box.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#000;display:flex;align-items:center;justify-content:center;margin:0;padding:0;overflow:hidden;';
-            if (media.tagName === 'VIDEO') {{
-                window.__tgb_vid_restore = {{ parent: media.parentNode, next: media.nextSibling, css: media.style.cssText }};
-                media.style.cssText = 'max-width:100vw;max-height:100vh;width:100vw;height:100vh;object-fit:contain;background:#000;';
-                box.appendChild(media);
-            }} else if (media.tagName === 'IMG') {{
+            if (media.tagName === 'IMG') {{
                 const im = document.createElement('img');
                 im.src = media.currentSrc || media.src;
                 im.style.cssText = 'max-width:100vw;max-height:100vh;width:100vw;height:100vh;object-fit:contain;background:#000;';
@@ -327,16 +383,6 @@ pub fn build_media_lightbox_js(px: usize, py: usize) -> String {
 pub fn build_close_lightbox_js() -> String {
     r#"(() => {
         const box = document.getElementById('__tgb_media_lightbox');
-        if (window.__tgb_vid_restore && box) {
-            const v = box.querySelector('video');
-            const r = window.__tgb_vid_restore;
-            if (v && r.parent) {
-                v.style.cssText = r.css || '';
-                if (r.next && r.next.parentNode === r.parent) r.parent.insertBefore(v, r.next);
-                else r.parent.appendChild(v);
-            }
-            window.__tgb_vid_restore = null;
-        }
         if (box) box.remove();
     })()"#
         .to_string()
