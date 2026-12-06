@@ -30,7 +30,7 @@ use keymap::{map_char, InputLang};
 use profile::{local_path_to_file_url, ProfileStore};
 use tabs::TabManager;
 use text_edit::TextBuffer;
-use text_overlay::{build_extract_js, TextOverlay};
+use text_overlay::{build_extract_js, build_restore_pixel_text_js, TextOverlay};
 use wasm_server::LocalWasmServer;
 
 static RESIZED: AtomicBool = AtomicBool::new(false);
@@ -112,7 +112,7 @@ fn normalize_url_input(raw: &str) -> String {
 
 fn compute_viewport_size(cols: usize, view_rows: usize) -> (u32, u32) {
     // Responsive CSS viewport proportional to terminal aspect ratio (cell 2:4), always fitting cleanly
-    let css_w = ((cols as u32) * 6).clamp(360, 1280);
+    let css_w = ((cols as u32) * 4).clamp(360, 1024);
     let dst_w = (cols as u64 * 2).max(1);
     let dst_h = (view_rows as u64 * 4).max(1);
     let css_h = ((css_w as u64 * dst_h) / dst_w).clamp(240, 2400) as u32;
@@ -514,9 +514,13 @@ fn main() {
             tab_mgr.resize_active(view_size);
             comp.resize(cols, rows);
             comp.invalidate_full_clear();
+            last_rgba.clear();
+            last_img_w = 0;
+            last_img_h = 0;
             overlay.spans.clear();
             overlay.links.clear();
-            need_redraw_cached = !last_rgba.is_empty();
+            comp.clear_viewport(bar_rows);
+            need_redraw_cached = false;
             need_text_sync = overlay.enabled && (ui_mode != UiMode::MediaPreview && ui_mode != UiMode::ImageAlbum);
             pending_settled_resize = Some(Instant::now() + Duration::from_millis(200));
             bar_dirty = true;
@@ -544,7 +548,11 @@ fn main() {
                     tab_mgr.resize_active(view_size);
                     comp.resize(cols, rows);
                     comp.invalidate_full_clear();
-                    need_redraw_cached = !last_rgba.is_empty();
+                    comp.clear_viewport(bar_rows);
+                    last_rgba.clear();
+                    last_img_w = 0;
+                    last_img_h = 0;
+                    need_redraw_cached = false;
                     need_text_sync = overlay.enabled && (ui_mode != UiMode::MediaPreview && ui_mode != UiMode::ImageAlbum);
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
@@ -1762,8 +1770,14 @@ fn main() {
                             bar_dirty = true;
                         }
                         't' | 'T' => {
-                            overlay.toggle();
-                            need_text_sync = overlay.enabled;
+                            let is_txt = overlay.toggle();
+                            if !is_txt {
+                                tab_mgr.active_tab().webview.evaluate_javascript(
+                                    build_restore_pixel_text_js(),
+                                    |_| {},
+                                );
+                            }
+                            need_text_sync = is_txt;
                             comp.invalidate_full_clear();
                             frame_ready.store(true, Ordering::SeqCst);
                             bar_dirty = true;
@@ -1919,7 +1933,7 @@ fn main() {
             let cur_url = &tab_mgr.active_tab().url;
             let tab_tag = format!("T{}/{}", tab_mgr.active + 1, tab_mgr.len());
             let wasm_tag = if wasm_srv.is_running() { "WASM:ON" } else { "WASM:OFF" };
-            let txt_tag = if overlay.enabled { "V11-CLEAN" } else { "PIX" };
+            let txt_tag = if overlay.enabled { "V20-TXT" } else { "V20-PIX" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
             let extra = if toast_msg.is_empty() {
                 String::new()
