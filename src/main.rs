@@ -212,6 +212,7 @@ fn main() {
     let mut need_text_sync = true;
     let mut need_bridge_apply = true;
     let mut need_redraw_cached = false;
+    let mut delayed_repaint_at: Option<Instant> = None;
 
     let mut last_sync = Instant::now() - Duration::from_secs(2);
     let mut last_bridge_poll = Instant::now();
@@ -1118,10 +1119,54 @@ fn main() {
                 }
                 TermEvent::Click(col, row) => {
                     if row == 0 && bar_rows > 0 {
+                        if ui_mode == UiMode::MediaPreview || ui_mode == UiMode::ImageAlbum {
+                            let fr = Arc::clone(&frame_ready);
+                            engine.active_tab().webview.evaluate_javascript(build_close_lightbox_js(), move |_| {
+                                fr.store(true, Ordering::SeqCst);
+                            });
+                            ui_mode = UiMode::Nav;
+                            comp.invalidate_full_clear();
+                            delayed_repaint_at = Some(Instant::now() + Duration::from_millis(160));
+                            bar_dirty = true;
+                            continue;
+                        }
                         ui_mode = UiMode::UrlBar;
                         url_buf.set(&engine.active_tab().url);
                         bar_dirty = true;
+                    } else if ui_mode == UiMode::ImageAlbum {
+                        if !album_urls.is_empty() {
+                            if col < cols / 2 {
+                                album_idx = if album_idx == 0 { album_urls.len() - 1 } else { album_idx - 1 };
+                            } else {
+                                album_idx = (album_idx + 1) % album_urls.len();
+                            }
+                            let fr = Arc::clone(&frame_ready);
+                            engine.active_tab().webview.evaluate_javascript(
+                                build_album_show_js(&album_urls[album_idx]),
+                                move |_| { fr.store(true, Ordering::SeqCst); },
+                            );
+                            delayed_repaint_at = Some(Instant::now() + Duration::from_millis(160));
+                            comp.invalidate_full_clear();
+                            bar_dirty = true;
+                        }
+                    } else if matches!(
+                        ui_mode,
+                        UiMode::ModalHistory
+                            | UiMode::ModalBookmarks
+                            | UiMode::ModalDownloads
+                            | UiMode::ModalUpload
+                            | UiMode::ModalJsDialog
+                    ) {
+                        ui_mode = UiMode::Nav;
+                        active_dialog = None;
+                        need_redraw_cached = true;
+                        comp.invalidate();
+                        bar_dirty = true;
                     } else if row >= bar_rows {
+                        if ui_mode == UiMode::UrlBar || ui_mode == UiMode::FindBar {
+                            ui_mode = UiMode::Nav;
+                            bar_dirty = true;
+                        }
                         if overlay.enabled && ui_mode != UiMode::MediaPreview && ui_mode != UiMode::ImageAlbum {
                             if let Some(href) = overlay.link_at(col, row).map(|s| s.to_string()) {
                                 engine.navigate_active(&servo, &href, view_size, true);
@@ -1172,6 +1217,7 @@ fn main() {
                             },
                         );
                         need_text_sync = overlay.enabled;
+                        delayed_repaint_at = Some(Instant::now() + Duration::from_millis(180));
                     }
                 }
                 TermEvent::Enter => match ui_mode {
@@ -1418,7 +1464,6 @@ fn main() {
                         't' | 'T' => {
                             let is_txt = overlay.toggle();
                             if !is_txt {
-                                // Explicitly remove TXT stylesheet and wait for callback to trigger fresh pixel repaint!
                                 let fr = Arc::clone(&frame_ready);
                                 engine.active_tab().webview.evaluate_javascript(
                                     build_restore_pixel_mode_js(),
@@ -1426,9 +1471,11 @@ fn main() {
                                         fr.store(true, Ordering::SeqCst);
                                     },
                                 );
+                                delayed_repaint_at = Some(Instant::now() + Duration::from_millis(180));
                             }
                             need_text_sync = is_txt;
                             comp.invalidate_full_clear();
+                            frame_ready.store(true, Ordering::SeqCst);
                             bar_dirty = true;
                         }
                         _ => {}
@@ -1464,6 +1511,16 @@ fn main() {
 
         servo.spin_event_loop();
 
+        if let Some(t) = delayed_repaint_at {
+            if Instant::now() >= t {
+                delayed_repaint_at = None;
+                frame_ready.store(true, Ordering::SeqCst);
+                need_text_sync = overlay.enabled
+                    && ui_mode != UiMode::MediaPreview
+                    && ui_mode != UiMode::ImageAlbum;
+            }
+        }
+
         if last_rgba.is_empty() && last_periodic_paint.elapsed() >= Duration::from_millis(140) {
             last_periodic_paint = Instant::now();
             frame_ready.store(true, Ordering::SeqCst);
@@ -1483,7 +1540,7 @@ fn main() {
                 need_bridge_apply = false;
             }
 
-            if let Some((rgba, iw, ih)) = engine.read_frame(view_size) {
+            if let Some((rgba, iw, ih, exact)) = engine.read_frame(view_size) {
                 last_img_w = iw;
                 last_img_h = ih;
                 last_rgba = rgba;
@@ -1496,8 +1553,11 @@ fn main() {
                 }
                 frame_count += 1;
                 should_flush = true;
+                if !exact {
+                    // Surface painted at old dimensions; keep polling so supervisor heals at 350ms
+                    frame_ready.store(true, Ordering::SeqCst);
+                }
             } else {
-                // Keep retrying until resized surface paints (or supervisor heals it at 350ms)
                 frame_ready.store(true, Ordering::SeqCst);
             }
 
@@ -1589,7 +1649,7 @@ fn main() {
             let cur_url = &engine.active_tab().url;
             let tab_tag = format!("T{}/{}", engine.active + 1, engine.len());
             let wasm_tag = if wasm_srv.is_running() { "WASM:ON" } else { "WASM:OFF" };
-            let mode_tag = if overlay.enabled { "V30-TXT" } else { "V30-PIX" };
+            let mode_tag = if overlay.enabled { "V31-TXT" } else { "V31-PIX" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
             let extra = if toast_msg.is_empty() {
                 String::new()

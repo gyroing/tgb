@@ -134,24 +134,28 @@ pub fn smart_scroll_edge_js(to_bottom: bool) -> String {
 pub fn build_deep_click_js(px: usize, py: usize) -> String {
     format!(
         r#"(() => {{
-            const interactiveSel = 'a[href], button, [role="button"], input, textarea, select, label, [onclick], [aria-label*="close" i], [aria-label*="dismiss" i], [class*="close" i], [class*="dismiss" i], svg';
-            const probes = [[{0},{1}], [{0}-4,{1}], [{0}+4,{1}], [{0},{1}-4], [{0},{1}+4]];
-            let hitEl = null;
-            for (const [qx, qy] of probes) {{
-                const stack = document.elementsFromPoint ? document.elementsFromPoint(qx, qy) : [document.elementFromPoint(qx, qy)];
-                for (let el of stack) {{
-                    if (!el || el.id === '__tgb_media_lightbox') continue;
-                    while (el && el.shadowRoot) {{
-                        const inner = el.shadowRoot.elementFromPoint(qx, qy);
-                        if (!inner || inner === el) break;
-                        el = inner;
+            const primarySel = 'a[href], button, [role="button"], input, textarea, select, label, summary, [onclick], [tabindex]:not([tabindex="-1"])';
+            const closeSel = '[aria-label*="close" i], [aria-label*="dismiss" i], [title*="close" i], [class*="close" i], [class*="dismiss" i]';
+            const probes = [[{0},{1}], [{0}-4,{1}], [{0}+4,{1}], [{0},{1}-4], [{0},{1}+4], [{0}-8,{1}], [{0}+8,{1}]];
+
+            function findTarget(sel) {{
+                for (const [qx, qy] of probes) {{
+                    const stack = document.elementsFromPoint ? document.elementsFromPoint(qx, qy) : [document.elementFromPoint(qx, qy)];
+                    for (let el of stack) {{
+                        if (!el || el.id === '__tgb_media_lightbox') continue;
+                        while (el && el.shadowRoot) {{
+                            const inner = el.shadowRoot.elementFromPoint(qx, qy);
+                            if (!inner || inner === el) break;
+                            el = inner;
+                        }}
+                        const cand = el && el.closest ? el.closest(sel) : null;
+                        if (cand) return cand;
                     }}
-                    const cand = el && el.closest ? el.closest(interactiveSel) : null;
-                    if (cand) {{ hitEl = cand; break; }}
                 }}
-                if (hitEl) break;
+                return null;
             }}
-            if (!hitEl) hitEl = document.elementFromPoint({0}, {1});
+
+            let hitEl = findTarget(primarySel) || findTarget(closeSel) || document.elementFromPoint({0}, {1});
             if (!hitEl) return 'NAV';
 
             const protoA = hitEl.closest ? hitEl.closest('a[href^="mailto:"], a[href^="tel:"]') : null;
@@ -174,12 +178,25 @@ pub fn build_deep_click_js(px: usize, py: usize) -> String {
                 inp.focus();
                 try {{ hitEl.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch(_) {{}}
                 hitEl.dispatchEvent(new MouseEvent('mouseup', opts));
-                if (typeof hitEl.click === 'function') hitEl.click();
+                if (typeof inp.click === 'function') inp.click();
                 return 'INPUT';
             }}
 
             try {{ hitEl.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch(_) {{}}
             hitEl.dispatchEvent(new MouseEvent('mouseup', opts));
+
+            // If normal navigation link, dispatch cancellable click ONCE; only return NAVURL if SPA did not preventDefault
+            if (linkA && linkA.href) {{
+                const rawHref = (linkA.getAttribute('href') || '').trim();
+                const clickEv = new MouseEvent('click', opts);
+                const notCanceled = linkA.dispatchEvent(clickEv);
+                if (notCanceled && rawHref && !rawHref.startsWith('#') && !rawHref.toLowerCase().startsWith('javascript:')) {{
+                    return 'NAVURL:' + linkA.href;
+                }}
+                return 'NAV';
+            }}
+
+            // Non-link buttons/controls/banners: run native .click()
             if (typeof hitEl.click === 'function') {{
                 hitEl.click();
             }} else {{
@@ -187,12 +204,12 @@ pub fn build_deep_click_js(px: usize, py: usize) -> String {
             }}
 
             // Guaranteed close for stubborn cookie/ad banner X buttons
-            const hint = ((hitEl.getAttribute && (hitEl.getAttribute('aria-label') || '')) + ' ' + (hitEl.className || '') + ' ' + (hitEl.textContent || '')).toLowerCase();
-            if (/close|dismiss|cancel|بستن|×|✕|✖/.test(hint)) {{
+            const hint = ((hitEl.getAttribute && (hitEl.getAttribute('aria-label') || hitEl.getAttribute('title') || '')) + ' ' + String(hitEl.className || '') + ' ' + (hitEl.textContent || '')).toLowerCase();
+            if (/close|dismiss|cancel|بستن|رد|×|✕|✖/.test(hint)) {{
                 let p = hitEl;
                 while (p && p !== document.body) {{
                     const st = getComputedStyle(p);
-                    if (st.position === 'fixed' || st.position === 'sticky' || p.getAttribute('role') === 'dialog' || /banner|modal|popup|cookie|consent|overlay/i.test(String(p.className || p.id || ''))) {{
+                    if (st.position === 'fixed' || st.position === 'sticky' || p.getAttribute('role') === 'dialog' || /banner|modal|popup|cookie|consent|overlay|notice/i.test(String(p.className || p.id || ''))) {{
                         const targetBanner = p;
                         setTimeout(() => {{
                             if (targetBanner && targetBanner.isConnected && getComputedStyle(targetBanner).display !== 'none') {{
@@ -202,13 +219,6 @@ pub fn build_deep_click_js(px: usize, py: usize) -> String {
                         break;
                     }}
                     p = p.parentElement;
-                }}
-            }}
-
-            if (linkA && linkA.href) {{
-                const rawHref = (linkA.getAttribute('href') || '').trim();
-                if (rawHref && !rawHref.startsWith('#') && !rawHref.toLowerCase().startsWith('javascript:')) {{
-                    return 'NAVURL:' + linkA.href;
                 }}
             }}
             return 'NAV';

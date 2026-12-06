@@ -232,14 +232,20 @@ impl HybridCompositor {
         let sel_bg = (36, 62, 102);
         let fg = (235, 240, 250);
 
+        let visible_items = box_h.saturating_sub(1).max(1);
+        let scroll_off = selected
+            .map(|s| if s >= visible_items { s + 1 - visible_items } else { 0 })
+            .unwrap_or(0);
+
         for r in 0..box_h {
             let row = start_row + r;
             if row >= self.rows {
                 break;
             }
+            let item_idx = if r > 0 { Some(scroll_off + r - 1) } else { None };
             let row_bg = if r == 0 {
                 hdr_bg
-            } else if selected.map(|s| s + 1 == r).unwrap_or(false) {
+            } else if selected.is_some() && selected == item_idx {
                 sel_bg
             } else {
                 bg
@@ -253,7 +259,7 @@ impl HybridCompositor {
             let text_line = if r == 0 {
                 format!(" {}  (Enter:OK  Esc:Close)", title)
             } else {
-                lines.get(r - 1).cloned().unwrap_or_default()
+                item_idx.and_then(|i| lines.get(i)).cloned().unwrap_or_default()
             };
             let mut c = 1;
             for ch in text_line.chars() {

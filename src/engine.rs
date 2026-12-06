@@ -321,25 +321,29 @@ impl BrowserEngine {
         false
     }
 
-    pub fn read_frame(&mut self, size: PhysicalSize<u32>) -> Option<(Vec<u8>, usize, usize)> {
+    /// Returns `(rgba, width, height, exact_size_matched)`.
+    /// Only clears `resize_started_at` when Servo actually painted at the EXACT requested `size`,
+    /// guaranteeing `heal_resize_if_stalled` triggers if Android SWGL keeps the old smaller buffer!
+    pub fn read_frame(&mut self, size: PhysicalSize<u32>) -> Option<(Vec<u8>, usize, usize, bool)> {
         self.active_tab().webview.paint();
         let rect = Rect::new(
             Point2D::new(0, 0),
             Size2D::new(size.width as i32, size.height as i32),
         );
         if let Some(img) = self.ctx.read_to_image(rect.into()) {
-            self.resize_started_at = None;
-            if let Some(sy) = self.pending_restore_scroll.take() {
-                self.active_tab().webview.evaluate_javascript(
-                    format!("window.scrollTo(0, {});", sy),
-                    |_| {},
-                );
+            let iw = img.width();
+            let ih = img.height();
+            let exact = iw == size.width && ih == size.height;
+            if exact {
+                self.resize_started_at = None;
+                if let Some(sy) = self.pending_restore_scroll.take() {
+                    self.active_tab().webview.evaluate_javascript(
+                        format!("window.scrollTo(0, {});", sy),
+                        |_| {},
+                    );
+                }
             }
-            return Some((
-                img.as_raw().to_vec(),
-                img.width() as usize,
-                img.height() as usize,
-            ));
+            return Some((img.as_raw().to_vec(), iw as usize, ih as usize, exact));
         }
         None
     }

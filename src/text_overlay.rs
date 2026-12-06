@@ -312,17 +312,7 @@ pub fn build_extract_js(txt_mode: bool) -> String {
   if (!st && document.head) {{
     st = document.createElement('style');
     st.id = '__tgb_txt_style';
-    st.textContent = `
-      body, p, li, td, th, dd, dt, span, a, div, h1, h2, h3, h4, h5, h6, button, label {{
-        line-height: 16px !important;
-        letter-spacing: 0px !important;
-      }}
-      * {{
-        color: transparent !important;
-        text-shadow: none !important;
-        caret-color: transparent !important;
-      }}
-    `;
+    st.textContent = `* {{ color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }}`;
     document.head.appendChild(st);
   }}
   if (st) st.disabled = true;
@@ -419,12 +409,14 @@ pub fn build_extract_js(txt_mode: bool) -> String {
       const g = merged[i];
       if (Math.abs(g.midY - f.midY) <= 7) {{
         const gap = Math.max(f.left - g.right, g.left - f.right);
-        if (gap <= 20) {{
+        // Never merge two separate links or wide-spaced nav items into one hit box
+        const sameLink = (g.href === f.href);
+        const maxGap = sameLink ? 18 : 8;
+        if (gap <= maxGap && (sameLink || (!g.href && !f.href))) {{
           g.items.push(f);
           g.left = Math.min(g.left, f.left);
           g.right = Math.max(g.right, f.right);
           g.top = Math.min(g.top, f.top);
-          if (!g.href && f.href) g.href = f.href;
           joined = true;
           break;
         }}

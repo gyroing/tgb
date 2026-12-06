@@ -11,7 +11,7 @@ pub enum TgbStatus {
 
 #[no_mangle]
 pub extern "C" fn tgb_abi_version() -> *const c_char {
-    static VER: &[u8] = b"libtgb_servo-0.5.0\0";
+    static VER: &[u8] = b"libtgb_servo-3.1.0\0";
     VER.as_ptr() as *const c_char
 }
 

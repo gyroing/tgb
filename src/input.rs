@@ -280,6 +280,28 @@ impl InputReader {
 
                 let b1 = self.buf[1];
 
+                // Legacy X10/Normal mouse report: ESC [ M <cb> <cx> <cy>
+                if b1 == b'[' && self.buf.len() >= 3 && self.buf[2] == b'M' {
+                    if self.buf.len() < 6 {
+                        break;
+                    }
+                    let cb = self.buf[3].saturating_sub(32);
+                    let col = self.buf[4].saturating_sub(33) as usize;
+                    let row = self.buf[5].saturating_sub(33) as usize;
+                    self.buf.drain(..6);
+                    if (cb & 64) != 0 {
+                        let dy = if (cb & 1) == 0 { -60 } else { 60 };
+                        self.queue.push_back(TermEvent::Scroll(dy));
+                    } else if (cb & 32) == 0 {
+                        match cb & 3 {
+                            0 => self.queue.push_back(TermEvent::Click(col, row)),
+                            2 => self.queue.push_back(TermEvent::RightClick(col, row)),
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+
                 // CSI sequence: ESC [ ... final_byte (0x40..=0x7E)
                 if b1 == b'[' {
                     // Wait if ESC[200~ might still be arriving
@@ -373,18 +395,22 @@ impl InputReader {
 }
 
 fn parse_csi(params: &str, final_byte: u8) -> Option<TermEvent> {
-    // SGR Mouse: ESC [ < btn ; col ; row M/m
+    // SGR Mouse: ESC [ < btn ; col ; row M/m (handles modifier bits 4/8/16 and ignores drag bit 32)
     if let Some(sgr) = params.strip_prefix('<') {
         let mut parts = sgr.split(';');
         let btn: u32 = parts.next()?.parse().ok()?;
         let col: usize = parts.next()?.parse::<usize>().ok()?.saturating_sub(1);
         let row: usize = parts.next()?.parse::<usize>().ok()?.saturating_sub(1);
         let is_press = final_byte == b'M';
-        return match btn {
-            64 => Some(TermEvent::Scroll(-60)),
-            65 => Some(TermEvent::Scroll(60)),
-            0 if is_press => Some(TermEvent::Click(col, row)),
-            2 if is_press => Some(TermEvent::RightClick(col, row)),
+        if (btn & 64) != 0 {
+            return Some(TermEvent::Scroll(if (btn & 1) == 0 { -60 } else { 60 }));
+        }
+        if !is_press || (btn & 32) != 0 {
+            return None;
+        }
+        return match btn & 3 {
+            0 => Some(TermEvent::Click(col, row)),
+            2 => Some(TermEvent::RightClick(col, row)),
             _ => None,
         };
     }
