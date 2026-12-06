@@ -1421,6 +1421,7 @@ fn main() {
                     }
                 }
                 TermEvent::Enter => match ui_mode {
+                    UiMode::MediaPreview => {}
                     UiMode::UrlBar => {
                         let target = normalize_url_input(&url_buf.as_string());
                         if target.starts_with("mailto:") || target.starts_with("tel:") {
