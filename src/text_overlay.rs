@@ -729,6 +729,7 @@ pub fn build_extract_js(txt_mode: bool) -> String {
   }}
 
   if (st) st.disabled = false;
+  if (document.body) void document.body.offsetHeight;
   return out.join('\n');
 }})()"#
     )
