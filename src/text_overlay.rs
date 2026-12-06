@@ -9,8 +9,8 @@ pub struct TextOverlay {
 impl TextOverlay {
     pub fn new() -> Self {
         Self {
-            // Unified engine text rendering by default (Servo renders crisp text; Alt+Shift+C extracts real text)
-            enabled: false,
+            // Enabled by default so Persian/Arabic renders crisply via bidi.rs on Termux & PC (toggle with 't')
+            enabled: true,
             spans: Vec::new(),
         }
     }

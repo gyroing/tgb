@@ -15,13 +15,14 @@ mod wasm_server;
 pub mod c_abi;
 
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use euclid::{Point2D, Rect, Size2D};
-use servo::{JSValue, RenderingContext, ServoBuilder, WebView};
+use servo::{JSValue, RenderingContext, ServoBuilder, SoftwareRenderingContext, WebView};
 
 use compositor::HybridCompositor;
 use input::{terminal_size, InputReader, TermEvent, TermGuard};
@@ -124,8 +125,56 @@ fn guess_mime_from_path(path: &Path) -> &'static str {
     }
 }
 
-fn install_page_bridge(webview: &WebView, pure_black: bool, mobile_ua: bool) {
-    let blk_disabled = if pure_black { "false" } else { "true" };
+fn smart_scroll_js(dy: i32, dx: i32) -> String {
+    format!(
+        r#"(() => {{
+            const se = document.scrollingElement || document.documentElement || document.body;
+            if (se && (se.scrollHeight > window.innerHeight + 4 || se.scrollWidth > window.innerWidth + 4)) {{
+                window.scrollBy({dx}, {dy});
+                return;
+            }}
+            let best = null;
+            let bestArea = 0;
+            for (const el of document.querySelectorAll('main, section, div, article')) {{
+                const st = getComputedStyle(el);
+                if ((st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 8) {{
+                    const area = el.clientWidth * el.clientHeight;
+                    if (area > bestArea) {{ bestArea = area; best = el; }}
+                }}
+            }}
+            if (best) {{ best.scrollTop += {dy}; best.scrollLeft += {dx}; }}
+            else {{ window.scrollBy({dx}, {dy}); }}
+        }})()"#
+    )
+}
+
+fn smart_scroll_edge_js(to_bottom: bool) -> String {
+    let dir = if to_bottom { "true" } else { "false" };
+    format!(
+        r#"(() => {{
+            const toBottom = {dir};
+            const se = document.scrollingElement || document.documentElement || document.body;
+            if (se && se.scrollHeight > window.innerHeight + 4) {{
+                window.scrollTo(0, toBottom ? se.scrollHeight : 0);
+                return;
+            }}
+            let best = null;
+            let bestArea = 0;
+            for (const el of document.querySelectorAll('main, section, div, article')) {{
+                const st = getComputedStyle(el);
+                if ((st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 8) {{
+                    const area = el.clientWidth * el.clientHeight;
+                    if (area > bestArea) {{ bestArea = area; best = el; }}
+                }}
+            }}
+            if (best) {{ best.scrollTop = toBottom ? best.scrollHeight : 0; }}
+            else {{ window.scrollTo(0, toBottom ? document.body.scrollHeight : 0); }}
+        }})()"#
+    )
+}
+
+/// Non-destructive page bridge: ZERO color or background overrides!
+fn install_page_bridge(webview: &WebView, mobile_ua: bool) {
     let ua_str = if mobile_ua {
         "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     } else {
@@ -133,15 +182,6 @@ fn install_page_bridge(webview: &WebView, pure_black: bool, mobile_ua: bool) {
     };
     let js = format!(
         r#"(() => {{
-            let st = document.getElementById('__tgb_pure_black');
-            if (!st && document.head) {{
-                st = document.createElement('style');
-                st.id = '__tgb_pure_black';
-                st.textContent = 'html, body, main, article, section, aside, nav, header, footer, [data-theme], [class*="surface"], [class*="bg-"] {{ background-color: #000000 !important; }}';
-                document.head.appendChild(st);
-            }}
-            if (st) st.disabled = {blk_disabled};
-
             try {{
                 Object.defineProperty(navigator, 'userAgent', {{ get: () => '{ua_str}', configurable: true }});
             }} catch (_) {{}}
@@ -182,10 +222,15 @@ fn request_text_sync(
     hide_in_page: bool,
     pending_text: &Arc<Mutex<Option<String>>>,
     text_ready: &Arc<AtomicBool>,
+    text_in_flight: &Arc<AtomicBool>,
 ) {
+    if text_in_flight.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let script = build_extract_js(hide_in_page);
     let slot = Arc::clone(pending_text);
     let flag = Arc::clone(text_ready);
+    let inflight = Arc::clone(text_in_flight);
     webview.evaluate_javascript(script, move |res| {
         if let Ok(JSValue::String(payload)) = res {
             if let Ok(mut guard) = slot.lock() {
@@ -193,6 +238,7 @@ fn request_text_sync(
                 flag.store(true, Ordering::SeqCst);
             }
         }
+        inflight.store(false, Ordering::SeqCst);
     });
 }
 
@@ -218,14 +264,24 @@ fn main() {
     let mut height = (view_rows * 4) as u32;
     let mut view_size = PhysicalSize::new(width, height);
 
+    let rendering_context = Rc::new(
+        SoftwareRenderingContext::new(view_size)
+            .expect("Failed to create headless software rendering context"),
+    );
+
     let frame_ready = Arc::new(AtomicBool::new(true));
     let servo = ServoBuilder::default().build();
-    let mut tab_mgr = TabManager::new(&servo, &initial_url, view_size, Arc::clone(&frame_ready));
+    let mut tab_mgr = TabManager::new(
+        &servo,
+        rendering_context.clone(),
+        &initial_url,
+        view_size,
+        Arc::clone(&frame_ready),
+    );
 
     let mut store = ProfileStore::load();
     store.record_history(&initial_url);
 
-    // Local WASM server starts ON by default (toggleable with Alt+Shift+O, cleanly stops on exit)
     let mut wasm_srv = LocalWasmServer::new();
     let _ = wasm_srv.start(&store.downloads_dir);
 
@@ -236,7 +292,6 @@ fn main() {
 
     let mut ui_mode = UiMode::Nav;
     let mut lang = InputLang::En;
-    let mut pure_black = true;
     let mut mobile_ua = false;
 
     let mut url_buf = TextBuffer::from_str(&initial_url);
@@ -252,19 +307,25 @@ fn main() {
     let open_upload_req = Arc::new(AtomicBool::new(false));
     let pending_text: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let text_ready = Arc::new(AtomicBool::new(false));
+    let text_in_flight = Arc::new(AtomicBool::new(false));
+    let bridge_in_flight = Arc::new(AtomicBool::new(false));
     let pending_copy: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let pending_save_html: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
     let pending_save_res: Arc<Mutex<Option<(String, String, bool)>>> = Arc::new(Mutex::new(None));
     let pending_bridge_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let pending_nav_url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let mut last_rgba: Vec<u8> = Vec::new();
     let mut last_img_w: usize = 0;
     let mut last_img_h: usize = 0;
-    let mut need_text_sync = false;
+    let mut need_text_sync = true;
     let mut need_bridge_apply = true;
     let mut need_redraw_cached = false;
+    let mut pending_settled_resize: Option<Instant> = None;
+
     let mut last_sync = Instant::now() - Duration::from_secs(2);
     let mut last_bridge_poll = Instant::now();
+    let mut last_render_flush = Instant::now() - Duration::from_secs(1);
     let mut last_periodic_paint = Instant::now();
 
     let mut rect = Rect::new(
@@ -278,10 +339,10 @@ fn main() {
     let mut bar_dirty = true;
 
     while !QUIT.load(Ordering::SeqCst) {
-        // 1. Dynamic resize (Termux keyboard show/hide, rotation, PC terminal resize)
-        let _ = RESIZED.swap(false, Ordering::SeqCst);
+        // 1. Dynamic resize (Termux virtual keyboard show/hide, screen rotation, PC terminal resize)
+        let winch_hit = RESIZED.swap(false, Ordering::SeqCst);
         let (new_cols, new_rows) = terminal_size();
-        if (new_cols != cols || new_rows != rows) && new_cols >= 4 && new_rows >= 2 {
+        if (winch_hit || new_cols != cols || new_rows != rows) && new_cols >= 4 && new_rows >= 2 {
             cols = new_cols;
             rows = new_rows;
             bar_rows = if rows > 4 { 1 } else { 0 };
@@ -293,15 +354,45 @@ fn main() {
                 Point2D::new(0, 0),
                 Size2D::new(width as i32, height as i32),
             );
-            tab_mgr.resize_active_if_needed(view_size);
+            tab_mgr.resize_active(view_size);
             comp.resize(cols, rows);
+            comp.invalidate_full_clear();
             comp.clear_viewport(bar_rows);
             last_rgba.clear();
             last_img_w = 0;
             last_img_h = 0;
+            overlay.spans.clear();
             need_text_sync = overlay.enabled;
+            pending_settled_resize = Some(Instant::now() + Duration::from_millis(120));
             bar_dirty = true;
             frame_ready.store(true, Ordering::SeqCst);
+        }
+
+        // Second-stage settled resize once Termux virtual keyboard animation finishes
+        if let Some(deadline) = pending_settled_resize {
+            if Instant::now() >= deadline {
+                pending_settled_resize = None;
+                let (sc, sr) = terminal_size();
+                if sc >= 4 && sr >= 2 {
+                    cols = sc;
+                    rows = sr;
+                    bar_rows = if rows > 4 { 1 } else { 0 };
+                    view_rows = rows.saturating_sub(bar_rows).max(1);
+                    width = (cols * 2) as u32;
+                    height = (view_rows * 4) as u32;
+                    view_size = PhysicalSize::new(width, height);
+                    rect = Rect::new(
+                        Point2D::new(0, 0),
+                        Size2D::new(width as i32, height as i32),
+                    );
+                    tab_mgr.resize_active(view_size);
+                    comp.resize(cols, rows);
+                    comp.invalidate_full_clear();
+                    need_text_sync = overlay.enabled;
+                    frame_ready.store(true, Ordering::SeqCst);
+                    bar_dirty = true;
+                }
+            }
         }
 
         // 2. Drain async results
@@ -309,6 +400,20 @@ fn main() {
             ui_mode = UiMode::ModalUpload;
             upload_buf.clear();
             bar_dirty = true;
+        }
+
+        if let Ok(mut g) = pending_nav_url.lock() {
+            if let Some(target_url) = g.take() {
+                tab_mgr.navigate_active(&servo, &target_url, view_size, true, false);
+                store.record_history(&target_url);
+                last_rgba.clear();
+                overlay.spans.clear();
+                comp.invalidate_full_clear();
+                need_bridge_apply = true;
+                need_text_sync = overlay.enabled;
+                frame_ready.store(true, Ordering::SeqCst);
+                bar_dirty = true;
+            }
         }
 
         if let Ok(mut g) = pending_copy.lock() {
@@ -346,12 +451,21 @@ fn main() {
 
         if let Ok(mut evs) = pending_bridge_events.lock() {
             for item in evs.drain(..) {
-                if let Some(pop_url) = item.strip_prefix("POPUP|") {
+                if let Some(cur_href) = item.strip_prefix("HREF|") {
+                    if tab_mgr.sync_observed_url(cur_href) {
+                        store.record_history(cur_href);
+                        need_bridge_apply = true;
+                        need_text_sync = overlay.enabled;
+                        bar_dirty = true;
+                    }
+                } else if let Some(pop_url) = item.strip_prefix("POPUP|") {
                     tab_mgr.new_tab(&servo, pop_url, view_size);
                     store.record_history(pop_url);
                     last_rgba.clear();
+                    overlay.spans.clear();
                     comp.invalidate_full_clear();
                     need_bridge_apply = true;
+                    need_text_sync = overlay.enabled;
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 } else if let Some(rest) = item.strip_prefix("DIALOG|") {
@@ -380,7 +494,7 @@ fn main() {
             }
         }
 
-        // 3. Process ALL queued terminal input events (zero dropped bytes)
+        // 3. Process ALL queued terminal input events
         while let Some(ev) = reader.poll_event() {
             match ev {
                 TermEvent::ToggleLang => {
@@ -393,6 +507,7 @@ fn main() {
                     ui_mode = UiMode::UrlBar;
                     url_buf.clear();
                     last_rgba.clear();
+                    overlay.spans.clear();
                     comp.invalidate_full_clear();
                     need_bridge_apply = true;
                     toast_msg = format!("TAB {}/{}", tab_mgr.active + 1, tab_mgr.len());
@@ -401,10 +516,11 @@ fn main() {
                 }
                 TermEvent::TabClose => {
                     if tab_mgr.close_active() {
-                        tab_mgr.resize_active_if_needed(view_size);
+                        tab_mgr.resize_active(view_size);
                         last_rgba.clear();
+                        overlay.spans.clear();
                         comp.invalidate_full_clear();
-                        tab_mgr.active_tab().webview.paint();
+                        need_text_sync = overlay.enabled;
                         frame_ready.store(true, Ordering::SeqCst);
                         bar_dirty = true;
                     } else {
@@ -416,37 +532,41 @@ fn main() {
                 }
                 TermEvent::TabNext => {
                     tab_mgr.next();
-                    tab_mgr.resize_active_if_needed(view_size);
+                    tab_mgr.resize_active(view_size);
                     last_rgba.clear();
+                    overlay.spans.clear();
                     comp.invalidate_full_clear();
-                    tab_mgr.active_tab().webview.paint();
+                    need_text_sync = overlay.enabled;
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::TabPrev => {
                     tab_mgr.prev();
-                    tab_mgr.resize_active_if_needed(view_size);
+                    tab_mgr.resize_active(view_size);
                     last_rgba.clear();
+                    overlay.spans.clear();
                     comp.invalidate_full_clear();
-                    tab_mgr.active_tab().webview.paint();
+                    need_text_sync = overlay.enabled;
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::TabSelect(n) => {
                     tab_mgr.select_one_based(n);
-                    tab_mgr.resize_active_if_needed(view_size);
+                    tab_mgr.resize_active(view_size);
                     last_rgba.clear();
+                    overlay.spans.clear();
                     comp.invalidate_full_clear();
-                    tab_mgr.active_tab().webview.paint();
+                    need_text_sync = overlay.enabled;
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::TabSelectLast => {
                     tab_mgr.select_last();
-                    tab_mgr.resize_active_if_needed(view_size);
+                    tab_mgr.resize_active(view_size);
                     last_rgba.clear();
+                    overlay.spans.clear();
                     comp.invalidate_full_clear();
-                    tab_mgr.active_tab().webview.paint();
+                    need_text_sync = overlay.enabled;
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
@@ -454,8 +574,10 @@ fn main() {
                     let cur_url = tab_mgr.active_tab().url.clone();
                     tab_mgr.new_tab(&servo, &cur_url, view_size);
                     last_rgba.clear();
+                    overlay.spans.clear();
                     comp.invalidate_full_clear();
                     need_bridge_apply = true;
+                    need_text_sync = overlay.enabled;
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
@@ -486,8 +608,10 @@ fn main() {
                     let help_url = store.ensure_help_html_url();
                     tab_mgr.new_tab(&servo, &help_url, view_size);
                     last_rgba.clear();
+                    overlay.spans.clear();
                     comp.invalidate_full_clear();
                     need_bridge_apply = true;
+                    need_text_sync = overlay.enabled;
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
@@ -535,36 +659,34 @@ fn main() {
                     }
                 }
                 TermEvent::NavBack => {
-                    if tab_mgr.go_back(&servo, view_size) {
-                        last_rgba.clear();
-                        comp.invalidate_full_clear();
-                        need_bridge_apply = true;
-                        toast_msg = "BACK".to_string();
-                    } else {
-                        tab_mgr.active_tab().webview.evaluate_javascript("history.back();".to_string(), |_| {});
-                        comp.invalidate_full_clear();
-                    }
+                    tab_mgr.go_back(&servo, view_size);
+                    last_rgba.clear();
+                    overlay.spans.clear();
+                    comp.invalidate_full_clear();
+                    need_bridge_apply = true;
+                    need_text_sync = overlay.enabled;
+                    toast_msg = "BACK".to_string();
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::NavForward => {
-                    if tab_mgr.go_forward(&servo, view_size) {
-                        last_rgba.clear();
-                        comp.invalidate_full_clear();
-                        need_bridge_apply = true;
-                        toast_msg = "FWD".to_string();
-                    } else {
-                        tab_mgr.active_tab().webview.evaluate_javascript("history.forward();".to_string(), |_| {});
-                        comp.invalidate_full_clear();
-                    }
+                    tab_mgr.go_forward(&servo, view_size);
+                    last_rgba.clear();
+                    overlay.spans.clear();
+                    comp.invalidate_full_clear();
+                    need_bridge_apply = true;
+                    need_text_sync = overlay.enabled;
+                    toast_msg = "FWD".to_string();
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::NavReload => {
                     tab_mgr.reload_active(&servo, view_size);
                     last_rgba.clear();
+                    overlay.spans.clear();
                     comp.invalidate_full_clear();
                     need_bridge_apply = true;
+                    need_text_sync = overlay.enabled;
                     toast_msg = "RELOAD".to_string();
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
@@ -583,6 +705,7 @@ fn main() {
                         |_| {},
                     );
                     toast_msg = format!("ZOOM {}%", z);
+                    need_text_sync = overlay.enabled;
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
@@ -595,6 +718,7 @@ fn main() {
                         |_| {},
                     );
                     toast_msg = format!("ZOOM {}%", z);
+                    need_text_sync = overlay.enabled;
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
@@ -606,19 +730,17 @@ fn main() {
                         |_| {},
                     );
                     toast_msg = "ZOOM 100%".to_string();
+                    need_text_sync = overlay.enabled;
                     frame_ready.store(true, Ordering::SeqCst);
                     bar_dirty = true;
                 }
                 TermEvent::TogglePureBlack => {
-                    pure_black = !pure_black;
-                    install_page_bridge(&tab_mgr.active_tab().webview, pure_black, mobile_ua);
-                    comp.invalidate_full_clear();
-                    frame_ready.store(true, Ordering::SeqCst);
+                    toast_msg = "ORIG COLORS".to_string();
                     bar_dirty = true;
                 }
                 TermEvent::ToggleUserAgent => {
                     mobile_ua = !mobile_ua;
-                    install_page_bridge(&tab_mgr.active_tab().webview, pure_black, mobile_ua);
+                    install_page_bridge(&tab_mgr.active_tab().webview, mobile_ua);
                     toast_msg = if mobile_ua { "UA:MOB".to_string() } else { "UA:DSK".to_string() };
                     bar_dirty = true;
                 }
@@ -704,6 +826,7 @@ fn main() {
                                     esc
                                 );
                                 tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
+                                need_text_sync = overlay.enabled;
                                 frame_ready.store(true, Ordering::SeqCst);
                             }
                         }
@@ -742,6 +865,7 @@ fn main() {
                                 esc
                             );
                             tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
+                            need_text_sync = overlay.enabled;
                             frame_ready.store(true, Ordering::SeqCst);
                         }
                     }
@@ -848,21 +972,20 @@ fn main() {
                             f_chg.store(true, Ordering::SeqCst);
                         }
                     });
+                    need_text_sync = overlay.enabled;
                     frame_ready.store(true, Ordering::SeqCst);
                 }
                 TermEvent::PageUp => {
-                    tab_mgr.active_tab().webview.evaluate_javascript(
-                        "window.scrollBy(0, -Math.max(160, window.innerHeight * 0.85));".to_string(),
-                        |_| {},
-                    );
-                    comp.invalidate();
+                    let step = -((height as i32) * 85 / 100).max(120);
+                    tab_mgr.active_tab().webview.evaluate_javascript(smart_scroll_js(step, 0), |_| {});
+                    need_text_sync = overlay.enabled;
+                    frame_ready.store(true, Ordering::SeqCst);
                 }
                 TermEvent::PageDown => {
-                    tab_mgr.active_tab().webview.evaluate_javascript(
-                        "window.scrollBy(0, Math.max(160, window.innerHeight * 0.85));".to_string(),
-                        |_| {},
-                    );
-                    comp.invalidate();
+                    let step = ((height as i32) * 85 / 100).max(120);
+                    tab_mgr.active_tab().webview.evaluate_javascript(smart_scroll_js(step, 0), |_| {});
+                    need_text_sync = overlay.enabled;
+                    frame_ready.store(true, Ordering::SeqCst);
                 }
                 TermEvent::Home => match ui_mode {
                     UiMode::UrlBar => { url_buf.move_home(); bar_dirty = true; }
@@ -878,8 +1001,9 @@ fn main() {
                         );
                     }
                     _ => {
-                        tab_mgr.active_tab().webview.evaluate_javascript("window.scrollTo(0, 0);".to_string(), |_| {});
-                        comp.invalidate();
+                        tab_mgr.active_tab().webview.evaluate_javascript(smart_scroll_edge_js(false), |_| {});
+                        need_text_sync = overlay.enabled;
+                        frame_ready.store(true, Ordering::SeqCst);
                     }
                 },
                 TermEvent::End => match ui_mode {
@@ -896,8 +1020,9 @@ fn main() {
                         );
                     }
                     _ => {
-                        tab_mgr.active_tab().webview.evaluate_javascript("window.scrollTo(0, document.body.scrollHeight);".to_string(), |_| {});
-                        comp.invalidate();
+                        tab_mgr.active_tab().webview.evaluate_javascript(smart_scroll_edge_js(true), |_| {});
+                        need_text_sync = overlay.enabled;
+                        frame_ready.store(true, Ordering::SeqCst);
                     }
                 },
                 TermEvent::ArrowLeft => match ui_mode {
@@ -914,8 +1039,9 @@ fn main() {
                         );
                     }
                     _ => {
-                        tab_mgr.active_tab().webview.evaluate_javascript("window.scrollBy(-40, 0);".to_string(), |_| {});
-                        comp.invalidate();
+                        tab_mgr.active_tab().webview.evaluate_javascript(smart_scroll_js(0, -40), |_| {});
+                        need_text_sync = overlay.enabled;
+                        frame_ready.store(true, Ordering::SeqCst);
                     }
                 },
                 TermEvent::ArrowRight => match ui_mode {
@@ -932,8 +1058,9 @@ fn main() {
                         );
                     }
                     _ => {
-                        tab_mgr.active_tab().webview.evaluate_javascript("window.scrollBy(40, 0);".to_string(), |_| {});
-                        comp.invalidate();
+                        tab_mgr.active_tab().webview.evaluate_javascript(smart_scroll_js(0, 40), |_| {});
+                        need_text_sync = overlay.enabled;
+                        frame_ready.store(true, Ordering::SeqCst);
                     }
                 },
                 TermEvent::Delete => match ui_mode {
@@ -960,29 +1087,15 @@ fn main() {
                             el.dispatchEvent(new Event('input', {bubbles:true}));
                         })()"#.to_string();
                         tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
+                        need_text_sync = overlay.enabled;
                         frame_ready.store(true, Ordering::SeqCst);
                     }
                     _ => {}
                 },
                 TermEvent::Scroll(dy) => {
-                    let (px, py) = last_cursor_px;
-                    let js = format!(
-                        r#"(() => {{
-                            let el = document.elementFromPoint({}, {});
-                            while (el && el !== document.body && el !== document.documentElement) {{
-                                const st = getComputedStyle(el);
-                                if ((st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight) {{
-                                    el.scrollTop += {};
-                                    return;
-                                }}
-                                el = el.parentElement;
-                            }}
-                            window.scrollBy(0, {});
-                        }})()"#,
-                        px, py, dy, dy
-                    );
-                    tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
-                    comp.invalidate();
+                    tab_mgr.active_tab().webview.evaluate_javascript(smart_scroll_js(dy, 0), |_| {});
+                    need_text_sync = overlay.enabled;
+                    frame_ready.store(true, Ordering::SeqCst);
                 }
                 TermEvent::ArrowUp => match ui_mode {
                     UiMode::ModalHistory | UiMode::ModalBookmarks | UiMode::ModalDownloads => {
@@ -990,8 +1103,9 @@ fn main() {
                         bar_dirty = true;
                     }
                     _ => {
-                        tab_mgr.active_tab().webview.evaluate_javascript("window.scrollBy(0, -48);".to_string(), |_| {});
-                        comp.invalidate();
+                        tab_mgr.active_tab().webview.evaluate_javascript(smart_scroll_js(-48, 0), |_| {});
+                        need_text_sync = overlay.enabled;
+                        frame_ready.store(true, Ordering::SeqCst);
                     }
                 },
                 TermEvent::ArrowDown => match ui_mode {
@@ -1008,14 +1122,15 @@ fn main() {
                         bar_dirty = true;
                     }
                     _ => {
-                        tab_mgr.active_tab().webview.evaluate_javascript("window.scrollBy(0, 48);".to_string(), |_| {});
-                        comp.invalidate();
+                        tab_mgr.active_tab().webview.evaluate_javascript(smart_scroll_js(48, 0), |_| {});
+                        need_text_sync = overlay.enabled;
+                        frame_ready.store(true, Ordering::SeqCst);
                     }
                 },
                 TermEvent::RightClick(col, row) => {
                     if row >= bar_rows {
-                        let px = col * 2;
-                        let py = (row - bar_rows) * 4;
+                        let px = col * 2 + 1;
+                        let py = (row - bar_rows) * 4 + 2;
                         last_cursor_px = (px, py);
                         let js = format!(
                             "const el=document.elementFromPoint({0},{1}); if(el) el.dispatchEvent(new MouseEvent('contextmenu',{{bubbles:true,cancelable:true,button:2,clientX:{0},clientY:{1}}}));",
@@ -1031,34 +1146,71 @@ fn main() {
                         url_buf.set(&tab_mgr.active_tab().url);
                         bar_dirty = true;
                     } else if row >= bar_rows {
-                        let px = col * 2;
-                        let py = (row - bar_rows) * 4;
+                        let px = col * 2 + 1;
+                        let py = (row - bar_rows) * 4 + 2;
                         last_cursor_px = (px, py);
                         let js = format!(
                             r#"(() => {{
-                                const el = document.elementFromPoint({0}, {1});
-                                if (!el) return 'NAV';
-                                const protoA = el.closest('a[href^="mailto:"], a[href^="tel:"]');
+                                function deepEl(x, y) {{
+                                    let el = document.elementFromPoint(x, y);
+                                    while (el && el.shadowRoot) {{
+                                        const inner = el.shadowRoot.elementFromPoint(x, y);
+                                        if (!inner || inner === el) break;
+                                        el = inner;
+                                    }}
+                                    return el;
+                                }}
+                                const interactiveSel = 'a[href], button, [role="button"], input, textarea, select, label, [onclick], [aria-label*="close" i], [aria-label*="dismiss" i], [class*="close" i], [class*="dismiss" i], svg';
+                                const probes = [[{0},{1}], [{0}-2,{1}], [{0}+2,{1}], [{0},{1}-3], [{0},{1}+3]];
+                                let el = deepEl({0}, {1});
+                                let best = el && el.closest ? el.closest(interactiveSel) : null;
+                                if (!best) {{
+                                    for (const [qx, qy] of probes) {{
+                                        const cand = deepEl(qx, qy);
+                                        if (cand && cand.closest) {{
+                                            const hit = cand.closest(interactiveSel);
+                                            if (hit) {{ el = cand; best = hit; break; }}
+                                        }}
+                                    }}
+                                }}
+                                const hitEl = best || el;
+                                if (!hitEl) return 'NAV';
+
+                                const protoA = hitEl.closest ? hitEl.closest('a[href^="mailto:"], a[href^="tel:"]') : null;
                                 if (protoA) return 'PROTO:' + protoA.getAttribute('href');
-                                const blankA = el.closest('a[target="_blank"][href]');
-                                if (blankA) return 'BLANK:' + blankA.href;
-                                const fileInp = el.closest('input[type="file"]');
+
+                                const linkA = hitEl.closest ? hitEl.closest('a[href]') : null;
+                                if (linkA && linkA.getAttribute('target') === '_blank' && linkA.href) {{
+                                    return 'BLANK:' + linkA.href;
+                                }}
+
+                                const fileInp = hitEl.closest ? hitEl.closest('input[type="file"]') : null;
                                 if (fileInp) {{ window.__tgb_file_input = fileInp; return 'UPLOAD'; }}
-                                const opts = {{bubbles:true, cancelable:true, composed:true, clientX:{0}, clientY:{1}, button:0}};
-                                el.dispatchEvent(new PointerEvent('pointerdown', opts));
-                                el.dispatchEvent(new MouseEvent('mousedown', opts));
-                                const inp = el.closest('input, textarea, [contenteditable="true"]');
+
+                                const opts = {{bubbles:true, cancelable:true, composed:true, view:window, clientX:{0}, clientY:{1}, button:0, buttons:1}};
+                                try {{ hitEl.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch(_) {{}}
+                                hitEl.dispatchEvent(new MouseEvent('mousedown', opts));
+
+                                const inp = hitEl.closest ? hitEl.closest('input, textarea, [contenteditable="true"]') : null;
                                 if (inp && !['checkbox','radio','submit','button','file'].includes((inp.type||'text').toLowerCase())) {{
                                     inp.focus();
-                                    el.dispatchEvent(new PointerEvent('pointerup', opts));
-                                    el.dispatchEvent(new MouseEvent('mouseup', opts));
-                                    el.click();
+                                    try {{ hitEl.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch(_) {{}}
+                                    hitEl.dispatchEvent(new MouseEvent('mouseup', opts));
+                                    hitEl.dispatchEvent(new MouseEvent('click', opts));
                                     return 'INPUT';
                                 }}
-                                el.dispatchEvent(new PointerEvent('pointerup', opts));
-                                el.dispatchEvent(new MouseEvent('mouseup', opts));
-                                const target = el.closest('label, button, a, [role="button"], input') || el;
-                                target.click();
+
+                                try {{ hitEl.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch(_) {{}}
+                                hitEl.dispatchEvent(new MouseEvent('mouseup', opts));
+                                const clickEv = new MouseEvent('click', opts);
+                                const notCanceled = hitEl.dispatchEvent(clickEv);
+
+                                if (linkA && notCanceled && linkA.href) {{
+                                    const rawHref = (linkA.getAttribute('href') || '').trim();
+                                    if (rawHref && !rawHref.startsWith('#') && !rawHref.toLowerCase().startsWith('javascript:')) {{
+                                        return 'NAVURL:' + linkA.href;
+                                    }}
+                                }}
                                 return 'NAV';
                             }})()"#,
                             px, py
@@ -1067,6 +1219,7 @@ fn main() {
                         let f_chg = Arc::clone(&focus_changed);
                         let u_req = Arc::clone(&open_upload_req);
                         let ev_slot = Arc::clone(&pending_bridge_events);
+                        let nav_slot = Arc::clone(&pending_nav_url);
                         tab_mgr.active_tab().webview.evaluate_javascript(js, move |res| {
                             if let Ok(JSValue::String(ref s)) = res {
                                 if s == "UPLOAD" {
@@ -1076,6 +1229,12 @@ fn main() {
                                 if let Some(u) = s.strip_prefix("BLANK:") {
                                     if let Ok(mut g) = ev_slot.lock() {
                                         g.push(format!("POPUP|{}", u));
+                                    }
+                                    return;
+                                }
+                                if let Some(nu) = s.strip_prefix("NAVURL:") {
+                                    if let Ok(mut g) = nav_slot.lock() {
+                                        *g = Some(nu.to_string());
                                     }
                                     return;
                                 }
@@ -1089,7 +1248,8 @@ fn main() {
                                 f_chg.store(true, Ordering::SeqCst);
                             }
                         });
-                        comp.invalidate();
+                        need_text_sync = overlay.enabled;
+                        frame_ready.store(true, Ordering::SeqCst);
                     }
                 }
                 TermEvent::Enter => match ui_mode {
@@ -1098,11 +1258,13 @@ fn main() {
                         if target.starts_with("mailto:") || target.starts_with("tel:") {
                             toast_msg = format!("LINK: {}", target);
                         } else if !target.is_empty() {
-                            tab_mgr.navigate_active(&servo, &target, view_size, true);
+                            tab_mgr.navigate_active(&servo, &target, view_size, true, true);
                             store.record_history(&target);
                             last_rgba.clear();
+                            overlay.spans.clear();
                             comp.invalidate_full_clear();
                             need_bridge_apply = true;
+                            need_text_sync = overlay.enabled;
                             frame_ready.store(true, Ordering::SeqCst);
                         }
                         ui_mode = UiMode::Nav;
@@ -1120,10 +1282,12 @@ fn main() {
                     }
                     UiMode::ModalHistory => {
                         if let Some(u) = store.history.get(modal_sel).cloned() {
-                            tab_mgr.navigate_active(&servo, &u, view_size, true);
+                            tab_mgr.navigate_active(&servo, &u, view_size, true, true);
                             last_rgba.clear();
+                            overlay.spans.clear();
                             comp.invalidate_full_clear();
                             need_bridge_apply = true;
+                            need_text_sync = overlay.enabled;
                             frame_ready.store(true, Ordering::SeqCst);
                         } else {
                             need_redraw_cached = true;
@@ -1133,10 +1297,12 @@ fn main() {
                     }
                     UiMode::ModalBookmarks => {
                         if let Some(u) = store.bookmarks.get(modal_sel).cloned() {
-                            tab_mgr.navigate_active(&servo, &u, view_size, true);
+                            tab_mgr.navigate_active(&servo, &u, view_size, true, true);
                             last_rgba.clear();
+                            overlay.spans.clear();
                             comp.invalidate_full_clear();
                             need_bridge_apply = true;
+                            need_text_sync = overlay.enabled;
                             frame_ready.store(true, Ordering::SeqCst);
                         } else {
                             need_redraw_cached = true;
@@ -1209,13 +1375,16 @@ fn main() {
                             }
                         })()"#.to_string();
                         tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
-                        comp.invalidate();
+                        need_text_sync = overlay.enabled;
+                        frame_ready.store(true, Ordering::SeqCst);
                     }
                     UiMode::Nav => {
                         tab_mgr.active_tab().webview.evaluate_javascript(
                             "if(document.activeElement && document.activeElement.click) document.activeElement.click();".to_string(),
                             |_| {},
                         );
+                        need_text_sync = overlay.enabled;
+                        frame_ready.store(true, Ordering::SeqCst);
                     }
                 },
                 TermEvent::Backspace => match ui_mode {
@@ -1244,6 +1413,7 @@ fn main() {
                             el.dispatchEvent(new Event('input', {bubbles:true}));
                         })()"#.to_string();
                         tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
+                        need_text_sync = overlay.enabled;
                         frame_ready.store(true, Ordering::SeqCst);
                     }
                     _ => {}
@@ -1293,23 +1463,25 @@ fn main() {
                             esc
                         );
                         tab_mgr.active_tab().webview.evaluate_javascript(js, |_| {});
+                        need_text_sync = overlay.enabled;
                         frame_ready.store(true, Ordering::SeqCst);
                     }
                     UiMode::Nav => match raw_ch {
                         'j' => {
-                            tab_mgr.active_tab().webview.evaluate_javascript("window.scrollBy(0, 48);".to_string(), |_| {});
-                            comp.invalidate();
+                            tab_mgr.active_tab().webview.evaluate_javascript(smart_scroll_js(48, 0), |_| {});
+                            need_text_sync = overlay.enabled;
+                            frame_ready.store(true, Ordering::SeqCst);
                         }
                         'k' => {
-                            tab_mgr.active_tab().webview.evaluate_javascript("window.scrollBy(0, -48);".to_string(), |_| {});
-                            comp.invalidate();
+                            tab_mgr.active_tab().webview.evaluate_javascript(smart_scroll_js(-48, 0), |_| {});
+                            need_text_sync = overlay.enabled;
+                            frame_ready.store(true, Ordering::SeqCst);
                         }
                         ' ' => {
-                            tab_mgr.active_tab().webview.evaluate_javascript(
-                                "const ae=document.activeElement; if(ae && (ae.tagName==='BUTTON'||ae.type==='checkbox'||ae.type==='radio')) ae.click(); else window.scrollBy(0, 180);".to_string(),
-                                |_| {},
-                            );
-                            comp.invalidate();
+                            let step = ((height as i32) * 65 / 100).max(100);
+                            tab_mgr.active_tab().webview.evaluate_javascript(smart_scroll_js(step, 0), |_| {});
+                            need_text_sync = overlay.enabled;
+                            frame_ready.store(true, Ordering::SeqCst);
                         }
                         'i' | 'I' => {
                             ui_mode = UiMode::Input;
@@ -1333,12 +1505,15 @@ fn main() {
             }
         }
 
-        // 4. Poll page bridge queue (popups + JS dialogs) every 250ms
-        if last_bridge_poll.elapsed() >= Duration::from_millis(250) {
+        // 4. Lightweight non-blocking bridge poll (every 600ms, guarded by in_flight)
+        if last_bridge_poll.elapsed() >= Duration::from_millis(600)
+            && !bridge_in_flight.swap(true, Ordering::SeqCst)
+        {
             last_bridge_poll = Instant::now();
             let ev_slot = Arc::clone(&pending_bridge_events);
+            let inflight = Arc::clone(&bridge_in_flight);
             tab_mgr.active_tab().webview.evaluate_javascript(
-                "window.__tgb_queue && window.__tgb_queue.length ? window.__tgb_queue.splice(0).join('\\n') : ''".to_string(),
+                "(() => { const q = (window.__tgb_queue && window.__tgb_queue.length) ? window.__tgb_queue.splice(0) : []; q.push('HREF|' + (window.location.href || '')); return q.join('\\n'); })()".to_string(),
                 move |res| {
                     if let Ok(JSValue::String(s)) = res {
                         if !s.is_empty() {
@@ -1349,29 +1524,33 @@ fn main() {
                             }
                         }
                     }
+                    inflight.store(false, Ordering::SeqCst);
                 },
             );
         }
 
         servo.spin_event_loop();
 
-        // Ensure first paint after tab switch / resize / navigation is never missed
-        if last_rgba.is_empty() && last_periodic_paint.elapsed() >= Duration::from_millis(120) {
+        if last_rgba.is_empty() && last_periodic_paint.elapsed() >= Duration::from_millis(160) {
             last_periodic_paint = Instant::now();
-            tab_mgr.active_tab().webview.paint();
             frame_ready.store(true, Ordering::SeqCst);
         }
 
-        let has_frame = frame_ready.swap(false, Ordering::SeqCst);
         let mut should_flush = false;
 
-        if has_frame {
+        // Throttled render & PTY flush (~22 FPS max) so Termux never freezes/stalls
+        if frame_ready.load(Ordering::SeqCst)
+            && last_render_flush.elapsed() >= Duration::from_millis(45)
+        {
+            frame_ready.store(false, Ordering::SeqCst);
+            last_render_flush = Instant::now();
+
             if need_bridge_apply {
-                install_page_bridge(&tab_mgr.active_tab().webview, pure_black, mobile_ua);
+                install_page_bridge(&tab_mgr.active_tab().webview, mobile_ua);
                 need_bridge_apply = false;
             }
             tab_mgr.active_tab().webview.paint();
-            if let Some(img) = tab_mgr.active_tab().ctx.read_to_image(rect.into()) {
+            if let Some(img) = tab_mgr.ctx.read_to_image(rect.into()) {
                 last_img_w = img.width() as usize;
                 last_img_h = img.height() as usize;
                 last_rgba.clear();
@@ -1383,7 +1562,7 @@ fn main() {
                 frame_count += 1;
                 should_flush = true;
             }
-            if overlay.enabled && last_sync.elapsed() >= Duration::from_millis(300) {
+            if overlay.enabled && last_sync.elapsed() >= Duration::from_millis(350) {
                 need_text_sync = true;
             }
         } else if need_redraw_cached && !last_rgba.is_empty() {
@@ -1395,12 +1574,13 @@ fn main() {
             should_flush = true;
         }
 
-        if overlay.enabled && need_text_sync && last_sync.elapsed() >= Duration::from_millis(80) {
+        if overlay.enabled && need_text_sync && last_sync.elapsed() >= Duration::from_millis(120) {
             request_text_sync(
                 &tab_mgr.active_tab().webview,
                 overlay.enabled,
                 &pending_text,
                 &text_ready,
+                &text_in_flight,
             );
             need_text_sync = false;
             last_sync = Instant::now();
@@ -1464,7 +1644,7 @@ fn main() {
             let cur_url = &tab_mgr.active_tab().url;
             let tab_tag = format!("T{}/{}", tab_mgr.active + 1, tab_mgr.len());
             let wasm_tag = if wasm_srv.is_running() { "WASM:ON" } else { "WASM:OFF" };
-            let blk_tag = if pure_black { "BLK" } else { "STD" };
+            let txt_tag = if overlay.enabled { "FA-TXT" } else { "PIX" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
             let extra = if toast_msg.is_empty() {
                 String::new()
@@ -1475,8 +1655,8 @@ fn main() {
             let status = match ui_mode {
                 UiMode::UrlBar => format!(" URL [{lang_tag}]: {}  (Enter:Go Esc:Nav ^Space:Lang)", url_buf.with_cursor_bar()),
                 UiMode::FindBar => format!(" FIND [{lang_tag}]: {}  (Enter:Find Esc:Nav)", find_buf.with_cursor_bar()),
-                UiMode::Input => format!(" INPUT [{tab_tag}|{lang_tag}|{ua_tag}|{wasm_tag}] {fps}fps | {cur_url}{extra}"),
-                _ => format!(" TGB [{tab_tag}|{lang_tag}|{blk_tag}|{ua_tag}|{wasm_tag}] {fps}fps | {cur_url}{extra}"),
+                UiMode::Input => format!(" INPUT [{tab_tag}|{lang_tag}|{txt_tag}|{ua_tag}|{wasm_tag}] {fps}fps | {cur_url}{extra}"),
+                _ => format!(" TGB [{tab_tag}|{lang_tag}|{txt_tag}|{ua_tag}|{wasm_tag}] {fps}fps | {cur_url}{extra}"),
             };
             let bg = match ui_mode {
                 UiMode::UrlBar | UiMode::FindBar => (18, 52, 40),

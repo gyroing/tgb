@@ -14,9 +14,8 @@ pub struct TabDelegate {
 }
 
 impl WebViewDelegate for TabDelegate {
-    fn notify_new_frame_ready(&self, webview: WebView) {
+    fn notify_new_frame_ready(&self, _webview: WebView) {
         if self.active_tab_id.load(Ordering::SeqCst) == self.tab_id {
-            webview.paint();
             self.frame_ready.store(true, Ordering::SeqCst);
         }
     }
@@ -24,7 +23,6 @@ impl WebViewDelegate for TabDelegate {
 
 pub struct BrowserTab {
     pub id: u64,
-    pub ctx: Rc<SoftwareRenderingContext>,
     pub webview: WebView,
     pub url: String,
     pub size: PhysicalSize<u32>,
@@ -35,6 +33,7 @@ pub struct BrowserTab {
 }
 
 pub struct TabManager {
+    pub ctx: Rc<SoftwareRenderingContext>,
     pub tabs: Vec<BrowserTab>,
     pub active: usize,
     next_id: u64,
@@ -45,12 +44,14 @@ pub struct TabManager {
 impl TabManager {
     pub fn new(
         servo: &Servo,
+        ctx: Rc<SoftwareRenderingContext>,
         initial_url: &str,
         size: PhysicalSize<u32>,
         frame_ready: Arc<AtomicBool>,
     ) -> Self {
         let active_tab_id = Arc::new(AtomicU64::new(1));
         let mut mgr = Self {
+            ctx,
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
@@ -85,33 +86,28 @@ impl TabManager {
         tab_id: u64,
         raw_url: &str,
         size: PhysicalSize<u32>,
-    ) -> (Rc<SoftwareRenderingContext>, WebView) {
+    ) -> WebView {
         let parsed = Url::parse(raw_url).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
-        let ctx = Rc::new(
-            SoftwareRenderingContext::new(size)
-                .expect("Failed to create software rendering context"),
-        );
         let delegate = Rc::new(TabDelegate {
             tab_id,
             active_tab_id: Arc::clone(&self.active_tab_id),
             frame_ready: Arc::clone(&self.frame_ready),
         });
-        let wv = WebViewBuilder::new(servo, ctx.clone())
+        let wv = WebViewBuilder::new(servo, self.ctx.clone())
             .url(parsed)
             .delegate(delegate)
             .build();
         wv.resize(size);
-        (ctx, wv)
+        wv
     }
 
     pub fn new_tab(&mut self, servo: &Servo, raw_url: &str, size: PhysicalSize<u32>) {
         let id = self.next_id;
         self.next_id += 1;
         self.active_tab_id.store(id, Ordering::SeqCst);
-        let (ctx, webview) = self.build_webview(servo, id, raw_url, size);
+        let webview = self.build_webview(servo, id, raw_url, size);
         self.tabs.push(BrowserTab {
             id,
-            ctx,
             webview,
             url: raw_url.to_string(),
             size,
@@ -124,65 +120,104 @@ impl TabManager {
         self.sync_active_id();
     }
 
-    /// Real native navigation in Servo: replaces active tab's WebView with a cleanly loaded URL,
-    /// working reliably even from `about:blank`, `file://`, `http://127.0.0.1`, or failed pages.
-    pub fn navigate_active(&mut self, servo: &Servo, new_url: &str, size: PhysicalSize<u32>, record_back: bool) {
+    pub fn navigate_active(
+        &mut self,
+        servo: &Servo,
+        new_url: &str,
+        size: PhysicalSize<u32>,
+        record_back: bool,
+        force_rebuild: bool,
+    ) {
         let tab_id = self.tabs[self.active].id;
         let old_url = self.tabs[self.active].url.clone();
         if record_back && !old_url.is_empty() && old_url != new_url && old_url != "about:blank" {
-            self.tabs[self.active].back_stack.push(old_url);
+            self.tabs[self.active].back_stack.push(old_url.clone());
             self.tabs[self.active].forward_stack.clear();
         }
-        let (ctx, webview) = self.build_webview(servo, tab_id, new_url, size);
-        let tab = &mut self.tabs[self.active];
-        tab.ctx = ctx;
-        tab.webview = webview;
-        tab.url = new_url.to_string();
-        tab.size = size;
+
+        let same_live_scheme = !force_rebuild
+            && (old_url.starts_with("http://") || old_url.starts_with("https://"))
+            && (new_url.starts_with("http://") || new_url.starts_with("https://"));
+
+        if same_live_scheme {
+            let esc = new_url.replace('\\', "\\\\").replace('\'', "\\'");
+            self.tabs[self.active]
+                .webview
+                .evaluate_javascript(format!("window.location.assign('{}');", esc), |_| {});
+            self.tabs[self.active].url = new_url.to_string();
+        } else {
+            let webview = self.build_webview(servo, tab_id, new_url, size);
+            let tab = &mut self.tabs[self.active];
+            tab.webview = webview;
+            tab.url = new_url.to_string();
+            tab.size = size;
+        }
         self.sync_active_id();
     }
 
+    pub fn sync_observed_url(&mut self, observed: &str) -> bool {
+        if observed.is_empty() || observed == "about:blank" {
+            return false;
+        }
+        let tab = &mut self.tabs[self.active];
+        if tab.url != observed {
+            if !tab.url.is_empty() && tab.url != "about:blank" {
+                if tab.back_stack.last().map(|s| s.as_str()) != Some(tab.url.as_str()) {
+                    tab.back_stack.push(tab.url.clone());
+                }
+            }
+            tab.url = observed.to_string();
+            return true;
+        }
+        false
+    }
+
     pub fn go_back(&mut self, servo: &Servo, size: PhysicalSize<u32>) -> bool {
-        let prev = self.tabs[self.active].back_stack.pop();
-        if let Some(target) = prev {
+        if let Some(target) = self.tabs[self.active].back_stack.pop() {
             let cur = self.tabs[self.active].url.clone();
             if !cur.is_empty() && cur != "about:blank" {
                 self.tabs[self.active].forward_stack.push(cur);
             }
-            self.navigate_active(servo, &target, size, false);
+            self.navigate_active(servo, &target, size, false, true);
             true
         } else {
+            self.tabs[self.active]
+                .webview
+                .evaluate_javascript("history.back();".to_string(), |_| {});
             false
         }
     }
 
     pub fn go_forward(&mut self, servo: &Servo, size: PhysicalSize<u32>) -> bool {
-        let next = self.tabs[self.active].forward_stack.pop();
-        if let Some(target) = next {
+        if let Some(target) = self.tabs[self.active].forward_stack.pop() {
             let cur = self.tabs[self.active].url.clone();
             if !cur.is_empty() && cur != "about:blank" {
                 self.tabs[self.active].back_stack.push(cur);
             }
-            self.navigate_active(servo, &target, size, false);
+            self.navigate_active(servo, &target, size, false, true);
             true
         } else {
+            self.tabs[self.active]
+                .webview
+                .evaluate_javascript("history.forward();".to_string(), |_| {});
             false
         }
     }
 
     pub fn reload_active(&mut self, servo: &Servo, size: PhysicalSize<u32>) {
         let cur = self.tabs[self.active].url.clone();
-        self.navigate_active(servo, &cur, size, false);
+        self.navigate_active(servo, &cur, size, false, true);
     }
 
-    pub fn resize_active_if_needed(&mut self, size: PhysicalSize<u32>) {
+    pub fn resize_active(&mut self, size: PhysicalSize<u32>) {
+        self.ctx.resize(size);
         let tab = &mut self.tabs[self.active];
-        if tab.size != size {
-            tab.ctx.resize(size);
-            tab.webview.resize(size);
-            tab.size = size;
-            tab.webview.paint();
-        }
+        tab.webview.resize(size);
+        tab.size = size;
+        tab.webview.evaluate_javascript(
+            "window.dispatchEvent(new Event('resize'));".to_string(),
+            |_| {},
+        );
     }
 
     pub fn close_active(&mut self) -> bool {

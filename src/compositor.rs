@@ -241,7 +241,7 @@ impl HybridCompositor {
     pub fn flush(&mut self) -> io::Result<()> {
         self.out.clear();
         if self.clear_screen {
-            self.out.extend_from_slice(b"\x1b[0m\x1b[2J");
+            self.out.extend_from_slice(b"\x1b[0m\x1b[2J\x1b[3J\x1b[H");
             self.clear_screen = false;
         }
 

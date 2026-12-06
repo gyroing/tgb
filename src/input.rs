@@ -447,13 +447,15 @@ fn parse_csi(params: &str, final_byte: u8) -> Option<TermEvent> {
         }
     }
 
-    match (params, final_byte) {
-        ("", b'A') => Some(TermEvent::ArrowUp),
-        ("", b'B') => Some(TermEvent::ArrowDown),
-        ("", b'C') => Some(TermEvent::ArrowRight),
-        ("", b'D') => Some(TermEvent::ArrowLeft),
-        ("", b'H') | ("1", b'~') | ("7", b'~') => Some(TermEvent::Home),
-        ("", b'F') | ("4", b'~') | ("8", b'~') => Some(TermEvent::End),
+    // Normalize default modifier ";1" (e.g., "1;1H", "5;1~", "6;1~") emitted by Termux & modern terminals
+    let base_param = params.strip_suffix(";1").unwrap_or(params);
+    match (base_param, final_byte) {
+        ("" | "1", b'A') => Some(TermEvent::ArrowUp),
+        ("" | "1", b'B') => Some(TermEvent::ArrowDown),
+        ("" | "1", b'C') => Some(TermEvent::ArrowRight),
+        ("" | "1", b'D') => Some(TermEvent::ArrowLeft),
+        ("" | "1", b'H') | ("1", b'~') | ("7", b'~') => Some(TermEvent::Home),
+        ("" | "1", b'F') | ("4", b'~') | ("8", b'~') => Some(TermEvent::End),
         ("5", b'~') => Some(TermEvent::PageUp),
         ("6", b'~') => Some(TermEvent::PageDown),
         ("3", b'~') => Some(TermEvent::Delete),
