@@ -707,3 +707,16 @@ pub fn build_extract_js(txt_mode: bool) -> String {
 }})()"#
     )
 }
+
+fn align_col(c0: usize, box_w: usize, vis_len: usize, align: char, base_rtl: bool) -> usize {
+    if vis_len >= box_w {
+        return c0;
+    }
+    if align == 'C' {
+        c0 + (box_w - vis_len) / 2
+    } else if align == 'R' || (align != 'L' && base_rtl) {
+        c0 + (box_w - vis_len)
+    } else {
+        c0
+    }
+}
