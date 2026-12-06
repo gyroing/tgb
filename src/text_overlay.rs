@@ -131,8 +131,8 @@ impl TextOverlay {
                     x1.parse::<usize>(),
                     y1.parse::<usize>(),
                 ) {
-                    let c0 = pm_to_grid(x0, cols).saturating_sub(1);
-                    let c1 = (pm_to_grid(x1, cols) + 1).min(cols);
+                    let c0 = pm_to_grid(x0, cols);
+                    let c1 = pm_to_grid(x1, cols).min(cols);
                     let r0 = row_offset + pm_to_grid(y0, view_rows);
                     let r1 = (row_offset + pm_to_grid(y1, view_rows)).min(total_rows);
                     if c1 > c0 && r1 > r0 {
@@ -247,22 +247,42 @@ impl TextOverlay {
                 }
             }
         }
+        let no_img_busy = vec![false; total_rows * cols];
         let mut text_busy = vec![false; total_rows * cols];
 
         for blk in blocks {
             if blk.r0 >= total_rows {
                 continue;
             }
-            let mut cur_row = blk.r0;
-            let nominal_h = (blk.r1.saturating_sub(blk.r0)).max(1);
-            let max_rows = (nominal_h + 4).min(total_rows.saturating_sub(blk.r0));
-            let mut placed_rows = 0usize;
+            // Keep each block strictly inside its own vertical box (at most +1 row for narrow wrapping)
+            // so NO block can ever slide down the page or glue onto other blocks!
+            let row_end = (blk.r1 + 1).min(total_rows);
 
+            // Check if this text block has free space beside images; if 100% covered by an image,
+            // it is an intentional caption/headline overlaid ON TOP of a hero photo/card, so allow drawing it there.
+            let mut has_non_img_slot = false;
+            for r in blk.r0..blk.r1.min(total_rows) {
+                if let Some((s0, s1)) =
+                    widest_free_segment(&img_busy, &text_busy, cols, r, blk.c0, blk.c1)
+                {
+                    if s1 - s0 >= 2 {
+                        has_non_img_slot = true;
+                        break;
+                    }
+                }
+            }
+            let mask_ref = if has_non_img_slot {
+                &img_busy
+            } else {
+                &no_img_busy
+            };
+
+            let mut cur_row = blk.r0;
             for para in &blk.paragraphs {
                 let mut t_idx = 0usize;
-                while t_idx < para.len() && cur_row < total_rows && placed_rows < max_rows {
+                while t_idx < para.len() && cur_row < row_end {
                     let Some((seg_c0, seg_c1)) =
-                        widest_free_segment(&img_busy, &text_busy, cols, cur_row, blk.c0, blk.c1)
+                        widest_free_segment(mask_ref, &text_busy, cols, cur_row, blk.c0, blk.c1)
                     else {
                         cur_row += 1;
                         continue;
@@ -274,14 +294,12 @@ impl TextOverlay {
                         continue;
                     }
 
-                    // Pack logical words that fit inside seg_w columns
                     let (tagged_logical, next_idx) = pack_line_tagged(para, t_idx, seg_w);
                     t_idx = next_idx;
                     if tagged_logical.is_empty() {
                         break;
                     }
 
-                    // Run exact Persian contextual shaping + BiDi WITH per-character link tags
                     let visual_tagged = bidi::to_visual_tagged(&tagged_logical, blk.base_rtl);
                     let vis_len = visual_tagged.len().min(seg_w);
                     if vis_len == 0 {
@@ -291,7 +309,6 @@ impl TextOverlay {
 
                     let draw_col = align_col(seg_c0, seg_w, vis_len, blk.align, blk.base_rtl);
 
-                    // Record exact per-word clickable link spans after visual reordering
                     let mut run_link: Option<usize> = None;
                     let mut run_start: usize = draw_col;
                     for (offset, &(_, lk)) in visual_tagged.iter().take(vis_len).enumerate() {
@@ -339,7 +356,6 @@ impl TextOverlay {
                     });
 
                     cur_row += 1;
-                    placed_rows += 1;
                 }
             }
         }
@@ -414,7 +430,6 @@ fn pack_line_tagged(
         let need = if used == 0 { wl } else { wl + 1 };
         if used + need > max_cols {
             if used == 0 {
-                // Single word longer than available column width: wrap cleanly
                 for ch in tok.text.chars().take(max_cols) {
                     out.push((ch, tok.link_idx));
                 }
@@ -501,11 +516,12 @@ pub fn build_restore_pixel_mode_js() -> String {
         .to_string()
 }
 
-/// Semantic Block & Image-Obstacle DOM Extractor:
-/// - Never mutates page layout or line-height (zero layout shift!)
-/// - Merges inline `<span>`, `<a>`, `<b>`, `<em>`, `#text` seamlessly into coherent logical paragraphs
-/// - Encodes per-link hrefs (`\x1e<href>\x1f<text>\x1e`) and explicit `<br>` (`\x1c`)
-/// - Resolves each block's clean solid background color for crisp, noise-free typography
+/// Exact Clip-Propagating Semantic Block & Image-Obstacle DOM Extractor:
+/// - Propagates ancestor `clip` rects from `overflow: hidden/clip/scroll/auto`:
+///   * Prunes collapsed dropdowns, `.sr-only` (1x1px), and off-screen carousel slides 100% accurately!
+///   * Keeps `overflow: visible` zero-height float wrappers (e.g. entekhab.ir) alive!
+/// - Clips every emitted text block to its exact visible intersection with `clip`
+/// - Preserves exact layout positions without ever mutating DOM geometry
 pub fn build_extract_js(txt_mode: bool) -> String {
     let mode_flag = if txt_mode { "true" } else { "false" };
     format!(
@@ -528,9 +544,19 @@ pub fn build_extract_js(txt_mode: bool) -> String {
   const clean = (s) => String(s || '').replace(/[\r\n|\x1c\x1e\x1f]+/g, ' ');
 
   const out = [];
-
   let blockCount = 0;
-  const MAX_BLOCKS = 800;
+  const MAX_BLOCKS = 600;
+
+  // 1. Visible image/media obstacles (text beside them wraps cleanly; overlaid headlines still draw via fallback)
+  for (const m of document.querySelectorAll('img, video, canvas, picture')) {{
+    if (m.closest && m.closest('#__tgb_media_lightbox')) continue;
+    const cs = getComputedStyle(m);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.05) continue;
+    const r = m.getBoundingClientRect();
+    if (r.width < 22 || r.height < 22) continue;
+    if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+    out.push(`IMG|${{pmX(r.left)}}|${{pmY(r.top)}}|${{pmX(r.right)}}|${{pmY(r.bottom)}}`);
+  }}
 
   const SKIP = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','LINK','SVG','IMG','VIDEO','AUDIO','CANVAS','IFRAME','OBJECT','OPTION']);
   const BLOCK_TAGS = new Set(['P','H1','H2','H3','H4','H5','H6','LI','TD','TH','DT','DD','BLOCKQUOTE','FIGCAPTION','PRE','SECTION','ARTICLE','MAIN','ASIDE','NAV','HEADER','FOOTER','DIV','UL','OL','DL','TABLE','TR','FORM','FIELDSET','BUTTON','SUMMARY']);
@@ -544,17 +570,6 @@ pub fn build_extract_js(txt_mode: bool) -> String {
     }}
     if (BLOCK_TAGS.has(el.tagName)) return true;
     return d === 'block' || d === 'list-item' || d === 'table-cell' || d === 'flex' || d === 'grid' || d === 'flow-root';
-  }}
-
-  // Container visibility check: ONLY prune display:none or opacity:0!
-  // NEVER prune by container getBoundingClientRect() because float/absolute/display:contents wrappers
-  // (like entekhab.ir) often have height=0 while their text children are fully visible in the viewport.
-  function isContainerAlive(el) {{
-    if (!el || el.id === '__tgb_media_lightbox') return false;
-    const cs = getComputedStyle(el);
-    if (cs.display === 'none' || cs.opacity === '0') return false;
-    if (cs.visibility === 'hidden' && el.childElementCount === 0) return false;
-    return true;
   }}
 
   function resolveBg(el) {{
@@ -582,7 +597,7 @@ pub fn build_extract_js(txt_mode: bool) -> String {
     if (node.nodeType !== 1 || SKIP.has(node.tagName)) return '';
     if (node.tagName === 'BR') return '\x1c';
     const cs = getComputedStyle(node);
-    if (cs.display === 'none' || cs.visibility === 'hidden') return '';
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.05) return '';
     let href = activeHref;
     if (node.tagName === 'A' && node.href) {{
       const raw = (node.getAttribute('href') || '').trim();
@@ -597,7 +612,10 @@ pub fn build_extract_js(txt_mode: bool) -> String {
     return acc;
   }}
 
-  function emitRun(container, runNodes) {{
+  function emitRun(container, runNodes, clip) {{
+    const ccs = getComputedStyle(container);
+    if (ccs.visibility === 'hidden' || parseFloat(ccs.fontSize || '12') < 1) return;
+
     const ownA = container.closest ? container.closest('a[href]') : null;
     const baseHref = (ownA && ownA.href && !(ownA.getAttribute('href') || '').trim().startsWith('#')) ? ownA.href : '';
 
@@ -640,24 +658,25 @@ pub fn build_extract_js(txt_mode: bool) -> String {
     if (!plain) return;
 
     const cr = container.getBoundingClientRect();
-    const hasContainerBox = cr.width >= 6 && cr.height >= 4;
+    const hasBox = cr.width >= 6 && cr.height >= 4;
     const isMultiLine = lineCountEst > 1 || encoded.includes('\x1c') || plain.length > 26;
-    const rawL = (isMultiLine && hasContainerBox)
+    const rawL = (isMultiLine && hasBox)
       ? cr.left
-      : (isFinite(minL) ? (hasContainerBox ? Math.max(cr.left, minL) : minL) : cr.left);
-    const rawR = (isMultiLine && hasContainerBox)
+      : (isFinite(minL) ? (hasBox ? Math.max(cr.left, minL) : minL) : cr.left);
+    const rawR = (isMultiLine && hasBox)
       ? cr.right
-      : (isFinite(maxR) ? (hasContainerBox ? Math.min(cr.right, maxR + 8) : maxR + 8) : cr.right);
+      : (isFinite(maxR) ? (hasBox ? Math.min(cr.right, maxR + 8) : maxR + 8) : cr.right);
     const rawT = isFinite(minT) ? minT : cr.top;
     const rawB = isFinite(maxB) ? maxB : cr.bottom;
-    const left = Math.max(0, rawL);
-    const right = Math.min(vw, rawR);
-    const top = rawT;
-    const bottom = rawB;
-    if (right - left < 4 || bottom - top < 2) return;
+
+    // Intersect strictly with ancestor clip rect (blocks hidden menus, .sr-only & offscreen carousel text!)
+    const left = Math.max(clip.l, rawL);
+    const right = Math.min(clip.r, rawR);
+    const top = Math.max(clip.t, rawT);
+    const bottom = Math.min(clip.b, rawB);
+    if (right - left < 6 || bottom - top < 2) return;
     if (bottom <= 0 || top >= vh || right <= 0 || left >= vw) return;
 
-    const ccs = getComputedStyle(container);
     const scs = getComputedStyle(sampleEl || container);
     const m = (ccs.color || scs.color || '').match(/\d+/g) || [240, 240, 240];
     const fgRgb = `${{m[0]}},${{m[1]}},${{m[2]}}`;
@@ -670,11 +689,33 @@ pub fn build_extract_js(txt_mode: bool) -> String {
     out.push(`BLK|${{pmX(left)}}|${{pmY(top)}}|${{pmX(right)}}|${{pmY(bottom)}}|${{align}}|${{dir}}|${{fgRgb}}|${{bgRgb}}|${{encoded}}`);
   }}
 
-  function walkBlock(el) {{
+  function walkBlock(el, clip) {{
     if (blockCount >= MAX_BLOCKS) return;
     if (!el || el.nodeType !== 1 || SKIP.has(el.tagName)) return;
+    if (el.id === '__tgb_media_lightbox') return;
     if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return;
-    if (!isContainerAlive(el)) return;
+
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || parseFloat(cs.opacity || '1') < 0.05) return;
+    if (cs.visibility === 'hidden' && el.childElementCount === 0) return;
+
+    // Propagate clip rect ONLY when element actually clips its children (overflow hidden/clip/scroll/auto)
+    let nextClip = clip;
+    if (el !== document.body && el !== document.documentElement) {{
+      const ox = cs.overflowX || cs.overflow || 'visible';
+      const oy = cs.overflowY || cs.overflow || 'visible';
+      const clipsX = ox === 'hidden' || ox === 'clip' || ox === 'scroll' || ox === 'auto';
+      const clipsY = oy === 'hidden' || oy === 'clip' || oy === 'scroll' || oy === 'auto';
+      if (clipsX || clipsY) {{
+        const r = el.getBoundingClientRect();
+        const nl = clipsX ? Math.max(clip.l, r.left) : clip.l;
+        const nr = clipsX ? Math.min(clip.r, r.right) : clip.r;
+        const nt = clipsY ? Math.max(clip.t, r.top) : clip.t;
+        const nb = clipsY ? Math.min(clip.b, r.bottom) : clip.b;
+        if (nr - nl < 3 || nb - nt < 3) return;
+        nextClip = {{ l: nl, t: nt, r: nr, b: nb }};
+      }}
+    }}
 
     let run = [];
     for (const child of el.childNodes) {{
@@ -683,24 +724,24 @@ pub fn build_extract_js(txt_mode: bool) -> String {
       }} else if (child.nodeType === 1) {{
         if (SKIP.has(child.tagName)) continue;
         const ccs = getComputedStyle(child);
-        if (ccs.display === 'none' || ccs.visibility === 'hidden') continue;
+        if (ccs.display === 'none' || parseFloat(ccs.opacity || '1') < 0.05) continue;
         if (isBlockEl(child)) {{
           if (run.length > 0) {{
-            emitRun(el, run);
+            emitRun(el, run, nextClip);
             run = [];
           }}
-          walkBlock(child);
+          walkBlock(child, nextClip);
         }} else {{
-          run.push(child);
+          if (ccs.visibility !== 'hidden') run.push(child);
         }}
       }}
     }}
     if (run.length > 0) {{
-      emitRun(el, run);
+      emitRun(el, run, nextClip);
     }}
   }}
 
-  walkBlock(document.body);
+  walkBlock(document.body, {{ l: 0, t: 0, r: vw, b: vh }});
 
   // 2. Form inputs & textareas
   const active = document.activeElement;
@@ -740,7 +781,6 @@ pub fn build_extract_js(txt_mode: bool) -> String {
 }})()"#
     )
 }
-
 
 fn align_col(c0: usize, box_w: usize, vis_len: usize, align: char, base_rtl: bool) -> usize {
     if vis_len >= box_w {
