@@ -185,8 +185,10 @@ fn scroll_page(
         let delta_rows = -(((dy as i64) * (view_rows as i64)) / (view_h as i64)) as isize;
         overlay.shift_vertical(delta_rows, bar_rows, total_rows);
     }
-    *need_text_sync = overlay.enabled;
-    *scroll_sync_at = Some(Instant::now() + Duration::from_millis(65));
+    let _ = need_text_sync;
+    if overlay.enabled {
+        *scroll_sync_at = Some(Instant::now() + Duration::from_millis(150));
+    }
     frame_ready.store(true, Ordering::SeqCst);
 }
 
@@ -1985,8 +1987,8 @@ fn main() {
                         }
                         frame_count += 1;
                         should_flush = true;
-                        if overlay.enabled && last_sync.elapsed() >= Duration::from_millis(900) {
-                            need_text_sync = true;
+                        if overlay.enabled && scroll_sync_at.is_none() && last_sync.elapsed() >= Duration::from_millis(260) {
+                            scroll_sync_at = Some(Instant::now() + Duration::from_millis(180));
                         }
                     }
                 } else {
@@ -1994,7 +1996,7 @@ fn main() {
                 }
             } else if need_redraw_cached && !last_rgba.is_empty() {
                 need_redraw_cached = false;
-                comp.draw_rgba_octant(&last_rgba, last_img_w, last_img_h, bar_rows);
+                comp.restore_base_cells();
                 if overlay.enabled
                     && ui_mode != UiMode::MediaPreview
                     && ui_mode != UiMode::ImageAlbum
@@ -2027,7 +2029,7 @@ fn main() {
                         if ep == layout_epoch.load(Ordering::SeqCst) {
                             overlay.load_from_wire(&payload, cols, view_rows, bar_rows);
                             if !last_rgba.is_empty() {
-                                comp.draw_rgba_octant(&last_rgba, last_img_w, last_img_h, bar_rows);
+                                comp.restore_base_cells();
                                 if overlay.enabled
                                     && ui_mode != UiMode::MediaPreview
                                     && ui_mode != UiMode::ImageAlbum
@@ -2085,7 +2087,7 @@ fn main() {
             let cur_url = &engine.active_tab().url;
             let tab_tag = format!("T{}/{}", engine.active + 1, engine.len());
             let wasm_tag = if wasm_srv.is_running() { "WASM" } else { "OFF" };
-            let mode_tag = if overlay.enabled { "V56-TXT" } else { "V56-PIX" };
+            let mode_tag = if overlay.enabled { "V58-TXT" } else { "V58-PIX" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
             let z = engine.active_tab().zoom;
             let z_tag = if z != 100 { format!("|{}%", z) } else { String::new() };

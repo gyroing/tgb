@@ -24,16 +24,18 @@ struct WordToken {
 }
 
 #[derive(Clone, Debug)]
-struct VisualLine {
+struct TextBlock {
     c0: usize,
     c1: usize,
-    row: usize,
-    max_row: usize,
+    r0: usize,
+    r1: usize,
+    single_line: bool,
     align: char,
     base_rtl: bool,
-    fg: (u8, u8, u8),
+    fg: Option<(u8, u8, u8)>,
     bg: Option<(u8, u8, u8)>,
-    tokens: Vec<WordToken>,
+    is_link_block: bool,
+    paragraphs: Vec<Vec<WordToken>>,
 }
 
 pub struct TextOverlay {
@@ -61,7 +63,7 @@ impl TextOverlay {
     }
 
     /// Instantly shifts existing text & links vertically on scroll so text stays in lockstep
-    /// with pixels until the fresh DOM text sync arrives ~60ms later.
+    /// with pixels until the fresh DOM text sync arrives.
     pub fn shift_vertical(&mut self, delta_rows: isize, min_row: usize, max_row: usize) {
         if delta_rows == 0 {
             return;
@@ -97,8 +99,10 @@ impl TextOverlay {
 
     /// Protocol per line:
     /// - Image obstacle: `IMG|x0_pm|y0_pm|x1_pm|y1_pm`
-    /// - Visual line:    `VLN|x0_pm|midy_pm|x1_pm|boty_pm|align|dir|fg_rgb|bg_rgb|encoded_text`
-    ///   Inline links in `encoded_text` are wrapped as `\x1e<href>\x1f<text>\x1e`.
+    /// - Text block:     `BLK|x0_pm|y0_pm|x1_pm|y1_pm|mode|align|dir|fg_rgb|bg_rgb|encoded_text`
+    ///   where `mode` is `S` (single-line, y0_pm = midY) or `M` (multi-line, y0_pm..y1_pm).
+    ///   `fg_rgb` can be `-` (auto-contrast in compositor) or `r,g,b`.
+    ///   Inline links in `encoded_text` are `\x1e<href>\x1f<text>\x1e`; explicit `<br>` is `\x1c`.
     pub fn load_from_wire(
         &mut self,
         payload: &str,
@@ -114,7 +118,7 @@ impl TextOverlay {
 
         let total_rows = row_offset + view_rows;
         let mut obstacles: Vec<GridRect> = Vec::new();
-        let mut lines: Vec<VisualLine> = Vec::new();
+        let mut blocks: Vec<TextBlock> = Vec::new();
         let mut href_table: Vec<String> = Vec::new();
 
         for raw in payload.lines() {
@@ -131,10 +135,11 @@ impl TextOverlay {
                     x1.parse::<usize>(),
                     y1.parse::<usize>(),
                 ) {
+                    // Use floor for r1/c1 so image boxes NEVER bleed into the caption/headline row below them!
                     let c0 = pm_to_grid(x0, cols);
-                    let c1 = pm_to_grid_ceil(x1, cols).min(cols);
+                    let c1 = pm_to_grid(x1, cols).min(cols);
                     let r0 = row_offset + pm_to_grid(y0, view_rows);
-                    let r1 = (row_offset + pm_to_grid_ceil(y1, view_rows)).min(total_rows);
+                    let r1 = (row_offset + pm_to_grid(y1, view_rows)).min(total_rows);
                     if c1 > c0 && r1 > r0 {
                         obstacles.push(GridRect { c0, r0, c1, r1 });
                     }
@@ -142,15 +147,16 @@ impl TextOverlay {
                 continue;
             }
 
-            let Some(rest) = raw.strip_prefix("VLN|") else {
+            let Some(rest) = raw.strip_prefix("BLK|") else {
                 continue;
             };
-            let mut p = rest.splitn(9, '|');
+            let mut p = rest.splitn(10, '|');
             let (
                 Some(x0_s),
-                Some(midy_s),
+                Some(y0_s),
                 Some(x1_s),
-                Some(boty_s),
+                Some(y1_s),
+                Some(mode_s),
                 Some(align_s),
                 Some(dir_s),
                 Some(fg_s),
@@ -166,44 +172,59 @@ impl TextOverlay {
                 p.next(),
                 p.next(),
                 p.next(),
+                p.next(),
             )
             else {
                 continue;
             };
 
-            let (Ok(x0), Ok(midy), Ok(x1), Ok(boty)) = (
+            let (Ok(x0), Ok(y0), Ok(x1), Ok(y1)) = (
                 x0_s.parse::<usize>(),
-                midy_s.parse::<usize>(),
+                y0_s.parse::<usize>(),
                 x1_s.parse::<usize>(),
-                boty_s.parse::<usize>(),
+                y1_s.parse::<usize>(),
             ) else {
                 continue;
             };
 
-            let tokens = parse_tokens(encoded_text, &mut href_table);
-            if tokens.is_empty() {
+            let paragraphs = parse_paragraphs(encoded_text, &mut href_table);
+            if paragraphs.is_empty() {
                 continue;
             }
 
+            let single_line = mode_s == "S";
             let c0 = pm_to_grid(x0, cols).min(cols.saturating_sub(1));
             let mut c1 = pm_to_grid_ceil(x1, cols).min(cols);
             if c1 <= c0 {
                 c1 = (c0 + 1).min(cols);
             }
-            let row = (row_offset + pm_to_grid(midy, view_rows)).min(total_rows.saturating_sub(1));
-            let max_row = (row_offset + pm_to_grid(boty, view_rows))
-                .max(row)
-                .min(total_rows.saturating_sub(1));
+            let r0 = (row_offset + pm_to_grid(y0, view_rows)).min(total_rows.saturating_sub(1));
+            let r1 = if single_line {
+                (r0 + 1).min(total_rows)
+            } else {
+                (row_offset + pm_to_grid_ceil(y1, view_rows))
+                    .max(r0 + 1)
+                    .min(total_rows)
+            };
 
-            let fg = parse_rgb(fg_s).unwrap_or((235, 238, 245));
+            let fg = if fg_s == "-" || fg_s.is_empty() {
+                None
+            } else {
+                parse_rgb(fg_s)
+            };
             let bg = if bg_s == "-" || bg_s.is_empty() {
                 None
             } else {
                 parse_rgb(bg_s)
             };
-
-            let first_rtl = tokens
+            let is_link_block = paragraphs
                 .iter()
+                .flat_map(|par| par.iter())
+                .all(|tok| tok.link_idx.is_some());
+
+            let first_rtl = paragraphs
+                .iter()
+                .flat_map(|par| par.iter())
                 .flat_map(|tok| tok.text.chars())
                 .find(|ch| bidi::is_rtl_char(*ch) || ch.is_ascii_alphabetic())
                 .map(bidi::is_rtl_char)
@@ -214,22 +235,24 @@ impl TextOverlay {
                 .next()
                 .unwrap_or(if base_rtl { 'R' } else { 'L' });
 
-            lines.push(VisualLine {
+            blocks.push(TextBlock {
                 c0,
                 c1,
-                row,
-                max_row,
+                r0,
+                r1,
+                single_line,
                 align,
                 base_rtl,
                 fg,
                 bg,
-                tokens,
+                is_link_block,
+                paragraphs,
             });
         }
 
         // Top-to-bottom, then horizontal reading order
-        lines.sort_by(|a, b| {
-            a.row.cmp(&b.row).then_with(|| {
+        blocks.sort_by(|a, b| {
+            a.r0.cmp(&b.r0).then_with(|| {
                 if a.base_rtl && b.base_rtl {
                     b.c1.cmp(&a.c1)
                 } else {
@@ -249,107 +272,139 @@ impl TextOverlay {
         let no_img_busy = vec![false; total_rows * cols];
         let mut text_busy = vec![false; total_rows * cols];
 
-        for ln in lines {
-            if ln.row >= total_rows {
+        for blk in blocks {
+            if blk.r0 >= total_rows {
                 continue;
             }
-            let box_w = ln.c1.saturating_sub(ln.c0);
+            let box_w = blk.c1.saturating_sub(blk.c0);
             if box_w == 0 {
                 continue;
             }
 
-            // Pick target row: exact `ln.row` first, or `ln.row + 1` ONLY if still inside this line's own container!
-            let mut chosen_row = None;
-            let try_end = (ln.row + 1).min(ln.max_row).min(total_rows.saturating_sub(1));
-            for r in ln.row..=try_end {
-                if let Some((s0, s1)) = widest_free_segment(&img_busy, &text_busy, cols, r, ln.c0, ln.c1) {
+            let row_end = if blk.single_line {
+                (blk.r0 + 1).min(total_rows)
+            } else {
+                (blk.r1 + 1).min(total_rows)
+            };
+
+            let mut has_non_img_slot = false;
+            for r in blk.r0..row_end {
+                if let Some((s0, s1)) =
+                    widest_free_segment(&img_busy, &text_busy, cols, r, blk.c0, blk.c1)
+                {
                     if s1 - s0 >= 2 || (box_w == 1 && s1 > s0) {
-                        chosen_row = Some((r, s0, s1, false));
+                        has_non_img_slot = true;
                         break;
                     }
                 }
             }
+            let mask_ref = if has_non_img_slot {
+                &img_busy
+            } else {
+                &no_img_busy
+            };
 
-            // If 100% of this visual line's own box is inside an image, it is a genuine overlaid caption/headline on a hero photo.
-            if chosen_row.is_none() {
-                for r in ln.row..=try_end {
-                    if let Some((s0, s1)) = widest_free_segment(&no_img_busy, &text_busy, cols, r, ln.c0, ln.c1) {
-                        if s1 - s0 >= 2 || (box_w == 1 && s1 > s0) {
-                            chosen_row = Some((r, s0, s1, true));
-                            break;
+            let resolved_fg = match blk.fg {
+                Some(c) => c,
+                None => {
+                    // Pick crisp auto color using known bg if present, otherwise neutral mid-gray
+                    // so compositor.overlay_text auto-contrasts against actual underlying cell bg!
+                    if let Some((br, bg_g, bb)) = blk.bg {
+                        let lum = (br as i32 * 3 + bg_g as i32 * 6 + bb as i32) / 10;
+                        if blk.is_link_block {
+                            if lum < 128 { (138, 180, 248) } else { (26, 75, 168) }
+                        } else if lum < 128 {
+                            (242, 245, 250)
+                        } else {
+                            (22, 24, 30)
                         }
+                    } else {
+                        (128, 128, 128)
                     }
                 }
-            }
-
-            let Some((draw_row, seg_c0, seg_c1, _is_overlay)) = chosen_row else {
-                continue;
             };
-            let seg_w = seg_c1 - seg_c0;
-            if seg_w == 0 {
-                continue;
-            }
 
-            // Fit this visual line cleanly inside `seg_w` (strictly respecting box margins!)
-            let (tagged_logical, _) = pack_line_tagged(&ln.tokens, 0, seg_w);
-            if tagged_logical.is_empty() {
-                continue;
-            }
+            let mut cur_row = blk.r0;
+            for para in &blk.paragraphs {
+                let mut t_idx = 0usize;
+                while t_idx < para.len() && cur_row < row_end {
+                    let Some((seg_c0, seg_c1)) =
+                        widest_free_segment(mask_ref, &text_busy, cols, cur_row, blk.c0, blk.c1)
+                    else {
+                        cur_row += 1;
+                        continue;
+                    };
 
-            let visual_tagged = bidi::to_visual_tagged(&tagged_logical, ln.base_rtl);
-            let vis_len = visual_tagged.len().min(seg_w);
-            if vis_len == 0 {
-                continue;
-            }
+                    let seg_w = seg_c1 - seg_c0;
+                    if seg_w == 0 || (seg_w < 2 && box_w > 1) {
+                        cur_row += 1;
+                        continue;
+                    }
 
-            let draw_col = align_col(seg_c0, seg_w, vis_len, ln.align, ln.base_rtl);
+                    let (tagged_logical, next_idx) = pack_line_tagged(para, t_idx, seg_w);
+                    t_idx = next_idx;
+                    if tagged_logical.is_empty() {
+                        break;
+                    }
 
-            // Register exact per-word clickable link spans after visual BiDi reordering
-            let mut run_link: Option<usize> = None;
-            let mut run_start: usize = draw_col;
-            for (offset, &(_, lk)) in visual_tagged.iter().take(vis_len).enumerate() {
-                let col = draw_col + offset;
-                if lk != run_link {
+                    let visual_tagged = bidi::to_visual_tagged(&tagged_logical, blk.base_rtl);
+                    let vis_len = visual_tagged.len().min(seg_w);
+                    if vis_len == 0 {
+                        cur_row += 1;
+                        continue;
+                    }
+
+                    let draw_col = align_col(seg_c0, seg_w, vis_len, blk.align, blk.base_rtl);
+
+                    let mut run_link: Option<usize> = None;
+                    let mut run_start: usize = draw_col;
+                    for (offset, &(_, lk)) in visual_tagged.iter().take(vis_len).enumerate() {
+                        let col = draw_col + offset;
+                        if lk != run_link {
+                            if let Some(id) = run_link {
+                                if let Some(href) = href_table.get(id) {
+                                    self.links.push(TerminalLink {
+                                        row: cur_row,
+                                        col_start: run_start,
+                                        col_end: col,
+                                        href: href.clone(),
+                                    });
+                                }
+                            }
+                            run_link = lk;
+                            run_start = col;
+                        }
+                    }
                     if let Some(id) = run_link {
                         if let Some(href) = href_table.get(id) {
                             self.links.push(TerminalLink {
-                                row: draw_row,
+                                row: cur_row,
                                 col_start: run_start,
-                                col_end: col,
+                                col_end: (draw_col + vis_len).min(cols),
                                 href: href.clone(),
                             });
                         }
                     }
-                    run_link = lk;
-                    run_start = col;
-                }
-            }
-            if let Some(id) = run_link {
-                if let Some(href) = href_table.get(id) {
-                    self.links.push(TerminalLink {
-                        row: draw_row,
-                        col_start: run_start,
-                        col_end: (draw_col + vis_len).min(cols),
-                        href: href.clone(),
+
+                    mark_busy(&mut text_busy, cols, cur_row, draw_col, vis_len);
+                    let visual_str: String = visual_tagged
+                        .into_iter()
+                        .take(vis_len)
+                        .map(|(ch, _)| ch)
+                        .collect();
+
+                    self.spans.push(TextSpan {
+                        col: draw_col,
+                        row: cur_row,
+                        max_cols: seg_w,
+                        text: visual_str,
+                        fg: resolved_fg,
+                        bg: blk.bg,
                     });
+
+                    cur_row += 1;
                 }
             }
-
-            mark_busy(&mut text_busy, cols, draw_row, draw_col, vis_len);
-            let visual_str: String = visual_tagged
-                .into_iter()
-                .take(vis_len)
-                .map(|(ch, _)| ch)
-                .collect();
-
-            self.spans.push(TextSpan {
-                col: draw_col,
-                row: draw_row,
-                max_cols: seg_w,
-                text: visual_str,
-                fg: ln.fg,
-                bg: ln.bg,
-            });
         }
     }
 }
@@ -374,31 +429,37 @@ fn intern_href(table: &mut Vec<String>, href: &str) -> Option<usize> {
     Some(idx)
 }
 
-fn parse_tokens(encoded: &str, href_table: &mut Vec<String>) -> Vec<WordToken> {
-    let mut tokens: Vec<WordToken> = Vec::new();
-    let mut is_link_seg = false;
-    for seg in encoded.split('\x1e') {
-        if is_link_seg {
-            if let Some((href, txt)) = seg.split_once('\x1f') {
-                let link_idx = intern_href(href_table, href);
-                for w in txt.split_whitespace() {
+fn parse_paragraphs(encoded: &str, href_table: &mut Vec<String>) -> Vec<Vec<WordToken>> {
+    let mut paragraphs: Vec<Vec<WordToken>> = Vec::new();
+    for para_str in encoded.split('\x1c') {
+        let mut tokens: Vec<WordToken> = Vec::new();
+        let mut is_link_seg = false;
+        for seg in para_str.split('\x1e') {
+            if is_link_seg {
+                if let Some((href, txt)) = seg.split_once('\x1f') {
+                    let link_idx = intern_href(href_table, href);
+                    for w in txt.split_whitespace() {
+                        tokens.push(WordToken {
+                            text: w.to_string(),
+                            link_idx,
+                        });
+                    }
+                }
+            } else {
+                for w in seg.split_whitespace() {
                     tokens.push(WordToken {
                         text: w.to_string(),
-                        link_idx,
+                        link_idx: None,
                     });
                 }
             }
-        } else {
-            for w in seg.split_whitespace() {
-                tokens.push(WordToken {
-                    text: w.to_string(),
-                    link_idx: None,
-                });
-            }
+            is_link_seg = !is_link_seg;
         }
-        is_link_seg = !is_link_seg;
+        if !tokens.is_empty() {
+            paragraphs.push(tokens);
+        }
     }
-    tokens
+    paragraphs
 }
 
 fn pack_line_tagged(
@@ -506,13 +567,12 @@ pub fn build_restore_pixel_mode_js() -> String {
         .to_string()
 }
 
-/// Exact Per-Visual-Line DOM Extractor:
-/// - Walks DOM with ancestor `clip` rect propagation (`overflow: hidden/clip/scroll/auto`)
-///   so collapsed menus, `.sr-only`, and offscreen slides are pruned while `overflow: visible` floats stay alive.
-/// - Measures EVERY `#text` node's exact visual lines via `Range.getClientRects()` (with binary-search
-///   word splitting for multi-line wrapped text nodes) so every line sits at the EXACT rendered position!
-/// - Groups inline `<span>`/`<a>`/`<b>` fragments ONLY when they share the SAME `blockId` and SAME visual line (`|dy| <= 6px`).
-/// - Respects inner content-box padding (never overflows margins/buttons) and maps vertical center (`midY`).
+/// Ultra-Fast Servo-Safe Element-Box DOM Extractor:
+/// - ZERO `document.createRange()` calls (avoids Servo's broken Range Y-offset & empty rects on flex/div/span!)
+/// - Uses ONLY `el.getBoundingClientRect()` (100% exact coordinates in Servo!)
+/// - Opaque-occlusion check via `document.elementFromPoint()` (prevents background tabs bleeding through overlays/dropdowns!)
+/// - NEVER removes/re-inserts `#__tgb_txt_style` on scroll or typing (ZERO reflows during scrolling!)
+/// - Viewport culling BEFORE `getComputedStyle` + hard 30ms JS execution budget (NEVER freezes on entekhab.ir!)
 pub fn build_extract_js(txt_mode: bool) -> String {
     let mode_flag = if txt_mode { "true" } else { "false" };
     format!(
@@ -525,8 +585,12 @@ pub fn build_extract_js(txt_mode: bool) -> String {
     return '';
   }}
   window.__tgb_txt_active = true;
-  if (st) st.remove();
   if (!document.body) return '';
+
+  const t0 = performance.now();
+  const BUDGET_MS = 32;
+  let timedOut = false;
+  let visited = 0;
 
   const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 390);
   const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 640);
@@ -536,30 +600,43 @@ pub fn build_extract_js(txt_mode: bool) -> String {
 
   const out = [];
 
-  // 1. Visible image/media obstacles (exact bounds)
-  for (const m of document.querySelectorAll('img, video, canvas, picture')) {{
-    if (m.closest && m.closest('#__tgb_media_lightbox')) continue;
-    const cs = getComputedStyle(m);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.05) continue;
+  // 1. Visible image/media obstacles (check rect FIRST before getComputedStyle!)
+  const imgs = document.querySelectorAll('img, video, canvas, picture');
+  for (let i = 0; i < imgs.length && i < 120; i++) {{
+    const m = imgs[i];
+    if (m.id === '__tgb_media_lightbox') continue;
     const r = m.getBoundingClientRect();
     if (r.width < 18 || r.height < 18) continue;
     if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+    const cs = getComputedStyle(m);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.05) continue;
     out.push(`IMG|${{pmX(r.left)}}|${{pmY(r.top)}}|${{pmX(r.right)}}|${{pmY(r.bottom)}}`);
   }}
 
   const SKIP = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','LINK','SVG','IMG','VIDEO','AUDIO','CANVAS','IFRAME','OBJECT','OPTION']);
   const BLOCK_TAGS = new Set(['P','H1','H2','H3','H4','H5','H6','LI','TD','TH','DT','DD','BLOCKQUOTE','FIGCAPTION','PRE','SECTION','ARTICLE','MAIN','ASIDE','NAV','HEADER','FOOTER','DIV','UL','OL','DL','TABLE','TR','FORM','FIELDSET','BUTTON','SUMMARY']);
 
-  function isLayoutBox(el) {{
-    if (!el || el.nodeType !== 1) return false;
+  function hasDirectText(el) {{
+    if (!el) return false;
+    for (let n = el.firstChild; n; n = n.nextSibling) {{
+      if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim()) return true;
+    }}
+    return false;
+  }}
+
+  function isOwnBox(el, cs) {{
     if (BLOCK_TAGS.has(el.tagName)) return true;
-    const d = getComputedStyle(el).display || '';
-    return d !== 'inline' && d !== 'contents';
+    const d = cs.display || '';
+    if (d !== 'inline' && d !== 'contents') return true;
+    // Standalone navbar/tab/dropdown links/spans whose parent has NO direct text siblings get their own box!
+    if ((el.tagName === 'A' || el.tagName === 'SPAN') && !hasDirectText(el.parentElement)) return true;
+    return false;
   }}
 
   function resolveBg(el) {{
     let p = el;
-    while (p && p.nodeType === 1) {{
+    let steps = 0;
+    while (p && p.nodeType === 1 && steps < 6) {{
       const cs = getComputedStyle(p);
       if (cs.backgroundImage && cs.backgroundImage !== 'none') return '-';
       const m = (cs.backgroundColor || '').match(/[\d.]+/g);
@@ -568,129 +645,132 @@ pub fn build_extract_js(txt_mode: bool) -> String {
         if (a > 0.25) return `${{Math.round(m[0])}},${{Math.round(m[1])}},${{Math.round(m[2])}}`;
       }}
       p = p.parentElement;
+      steps++;
     }}
     return '-';
   }}
 
-  function innerBoxOf(el) {{
-    const r = el.getBoundingClientRect();
-    if (r.width < 6 || r.height < 4) return null;
-    const cs = getComputedStyle(el);
+  function resolveFg(el, cs) {{
+    if (el.__tgb_c) return el.__tgb_c;
+    const m = (cs.color || '').match(/[\d.]+/g);
+    if (m && m.length >= 3) {{
+      const a = m.length >= 4 ? parseFloat(m[3]) : 1;
+      if (a > 0.15) {{
+        const rgb = `${{Math.round(m[0])}},${{Math.round(m[1])}},${{Math.round(m[2])}}`;
+        el.__tgb_c = rgb;
+        return rgb;
+      }}
+    }}
+    return '-';
+  }}
+
+  function innerBoxOf(r, cs) {{
+    if (r.width < 4 || r.height < 4) return null;
     const pl = parseFloat(cs.paddingLeft || '0') || 0;
     const pr = parseFloat(cs.paddingRight || '0') || 0;
     const bl = parseFloat(cs.borderLeftWidth || '0') || 0;
     const br = parseFloat(cs.borderRightWidth || '0') || 0;
     const l = r.left + pl + bl;
     const rr = r.right - pr - br;
-    if (rr - l < 4) return {{ l: r.left, r: r.right, b: r.bottom }};
-    return {{ l, r: rr, b: r.bottom }};
+    if (rr - l < 4) return {{ l: r.left, r: r.right, t: r.top, b: r.bottom }};
+    return {{ l, r: rr, t: r.top, b: r.bottom }};
   }}
 
-  // Extract exact visual lines from a single #text node using Range.getClientRects()
-  // (binary-searches exact word boundaries when wrapped across multiple lines)
-  function extractTextNodeLines(node) {{
-    const raw = node.nodeValue || '';
-    if (!raw.trim()) return [];
-    const rg = document.createRange();
-    rg.selectNodeContents(node);
-    const allRects = rg.getClientRects();
-    if (!allRects || allRects.length === 0) return [];
-
-    // Fast path: single visual line
-    if (allRects.length === 1) {{
-      const r = allRects[0];
-      if (r.width < 2 || r.height < 2) return [];
-      const txt = clean(raw).replace(/\s+/g, ' ').trim();
-      if (!txt) return [];
-      return [{{
-        left: r.left, right: r.right, top: r.top, bottom: r.bottom,
-        leadSp: /^\s/.test(raw), trailSp: /\s$/.test(raw), txt
-      }}];
-    }}
-
-    // Multi-line wrapped #text node: find exact word spans per visual line
-    const words = [];
-    const re = /\S+/g;
-    let m;
-    while ((m = re.exec(raw)) !== null) {{
-      words.push({{ s: m.index, e: m.index + m[0].length }});
-    }}
-    if (words.length === 0) return [];
-
-    const result = [];
-    let wi = 0;
-    while (wi < words.length && result.length < 40) {{
-      const startOff = words[wi].s;
-      let lo = wi;
-      let hi = words.length - 1;
-      let best = wi;
-      while (lo <= hi) {{
-        const mid = (lo + hi) >> 1;
-        rg.setStart(node, startOff);
-        rg.setEnd(node, words[mid].e);
-        const lr = rg.getClientRects();
-        if (lr.length <= 1) {{
-          best = mid;
-          lo = mid + 1;
-        }} else {{
-          hi = mid - 1;
-        }}
+  // Check if element `el` at `(cx, cy)` is occluded by an opaque overlay/dropdown/modal from another DOM branch
+  function isOccludedByOverlay(el, cx, cy) {{
+    if (cx < 0 || cx >= vw || cy < 0 || cy >= vh) return true;
+    const hit = document.elementFromPoint(cx, cy);
+    if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return false;
+    let p = hit;
+    let steps = 0;
+    while (p && p.nodeType === 1 && steps < 6) {{
+      if (p.contains(el)) return false;
+      const pcs = getComputedStyle(p);
+      if (pcs.backgroundImage && pcs.backgroundImage !== 'none') return true;
+      const m = (pcs.backgroundColor || '').match(/[\d.]+/g);
+      if (m && m.length >= 3) {{
+        const a = m.length >= 4 ? parseFloat(m[3]) : 1;
+        if (a > 0.5) return true;
       }}
-      rg.setStart(node, startOff);
-      rg.setEnd(node, words[best].e);
-      const rr = rg.getBoundingClientRect();
-      if (rr.width >= 2 && rr.height >= 2) {{
-        const txt = clean(raw.slice(startOff, words[best].e)).replace(/\s+/g, ' ').trim();
-        if (txt) {{
-          result.push({{
-            left: rr.left, right: rr.right, top: rr.top, bottom: rr.bottom,
-            leadSp: true, trailSp: true, txt
-          }});
-        }}
-      }}
-      wi = best + 1;
+      p = p.parentElement;
+      steps++;
     }}
-    return result;
+    return false;
   }}
 
-  const frags = [];
-  const MAX_FRAGS = 900;
+  const blocks = new Map();
+  let blockCount = 0;
+  const MAX_BLOCKS = 350;
   let nextBlockId = 1;
 
-  function walk(el, clip, blockId, blockBox, blockAlign, blockDir, activeHref) {{
-    if (frags.length >= MAX_FRAGS) return;
+  function ensureBlock(id, ownerEl, box, align, dir, fg, bg, fontSize) {{
+    let b = blocks.get(id);
+    if (!b) {{
+      if (blockCount >= MAX_BLOCKS) return null;
+      blockCount++;
+      b = {{
+        el: ownerEl, box, align, dir, fg, bg, fontSize,
+        minL: Infinity, maxR: -Infinity, minT: Infinity, maxB: -Infinity,
+        text: ''
+      }};
+      blocks.set(id, b);
+    }}
+    return b;
+  }}
+
+  function walk(el, clip, blockId, blockEl, blockBox, blockAlign, blockDir, activeHref) {{
+    if (timedOut || blockCount >= MAX_BLOCKS) return;
     if (!el || el.nodeType !== 1 || SKIP.has(el.tagName)) return;
     if (el.id === '__tgb_media_lightbox') return;
     if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return;
+
+    if ((++visited & 31) === 0 && (performance.now() - t0) > BUDGET_MS) {{
+      timedOut = true;
+      return;
+    }}
+
+    const isRoot = (el === document.body || el === document.documentElement);
+    const r = isRoot ? null : el.getBoundingClientRect();
+
+    // Fast off-screen subtree cull BEFORE getComputedStyle!
+    // Zero-height float wrappers (r.height < 2) are NEVER culled here so entekhab.ir stays intact.
+    if (r && r.height >= 2 && r.width >= 2) {{
+      if (r.bottom < -30 || r.top > vh + 30 || r.right < -30 || r.left > vw + 30) {{
+        const pos = el.style && el.style.position;
+        if (pos !== 'fixed' && pos !== 'sticky') return;
+      }}
+    }}
 
     const cs = getComputedStyle(el);
     if (cs.display === 'none' || parseFloat(cs.opacity || '1') < 0.05) return;
     if (cs.visibility === 'hidden' && el.childElementCount === 0) return;
 
     let nextClip = clip;
-    if (el !== document.body && el !== document.documentElement) {{
+    if (r) {{
       const ox = cs.overflowX || cs.overflow || 'visible';
       const oy = cs.overflowY || cs.overflow || 'visible';
       const clipsX = ox === 'hidden' || ox === 'clip' || ox === 'scroll' || ox === 'auto';
       const clipsY = oy === 'hidden' || oy === 'clip' || oy === 'scroll' || oy === 'auto';
       if (clipsX || clipsY) {{
-        const r = el.getBoundingClientRect();
         const nl = clipsX ? Math.max(clip.l, r.left) : clip.l;
         const nr = clipsX ? Math.min(clip.r, r.right) : clip.r;
         const nt = clipsY ? Math.max(clip.t, r.top) : clip.t;
         const nb = clipsY ? Math.min(clip.b, r.bottom) : clip.b;
         if (nr - nl < 3 || nb - nt < 3) return;
+        if (nb <= 0 || nt >= vh || nr <= 0 || nl >= vw) return;
         nextClip = {{ l: nl, t: nt, r: nr, b: nb }};
       }}
     }}
 
     let curBlockId = blockId;
+    let curBlockEl = blockEl;
     let curBlockBox = blockBox;
     let curAlign = blockAlign;
     let curDir = blockDir;
-    if (isLayoutBox(el)) {{
+    if (!isRoot && isOwnBox(el, cs)) {{
       curBlockId = nextBlockId++;
-      const ib = innerBoxOf(el);
+      curBlockEl = el;
+      const ib = r ? innerBoxOf(r, cs) : null;
       if (ib) curBlockBox = ib;
       curDir = cs.direction === 'rtl' ? 'R' : 'L';
       const ta = cs.textAlign || '';
@@ -705,158 +785,124 @@ pub fn build_extract_js(txt_mode: bool) -> String {
       }}
     }}
 
-    const elVisible = cs.visibility !== 'hidden' && parseFloat(cs.fontSize || '12') >= 1;
+    const fontSize = parseFloat(cs.fontSize || '13') || 13;
+    const elVisible = cs.visibility !== 'hidden' && fontSize >= 1;
     let cachedFg = null;
     let cachedBg = null;
+    let lastImgBottom = -Infinity;
 
-    for (const child of el.childNodes) {{
-      if (frags.length >= MAX_FRAGS) break;
+    for (let child = el.firstChild; child; child = child.nextSibling) {{
+      if (timedOut || blockCount >= MAX_BLOCKS) break;
       if (child.nodeType === 3) {{
         if (!elVisible) continue;
-        const lines = extractTextNodeLines(child);
-        if (lines.length === 0) continue;
+        const txt = clean(child.nodeValue).replace(/\s+/g, ' ');
+        if (!txt.trim()) continue;
+        if (!r || r.width < 2 || r.height < 2) continue;
+
+        let tTop = r.top;
+        if (isFinite(lastImgBottom) && lastImgBottom > tTop && lastImgBottom < r.bottom - 4) {{
+          tTop = lastImgBottom;
+        }}
+        const l = Math.max(nextClip.l, r.left);
+        const rr = Math.min(nextClip.r, r.right);
+        const t = Math.max(nextClip.t, tTop);
+        const b = Math.min(nextClip.b, r.bottom);
+        if (rr - l < 2 || b - t < 2) continue;
+        if (b <= 0 || t >= vh || rr <= 0 || l >= vw) continue;
+
         if (cachedFg === null) {{
-          const m = (cs.color || '').match(/\d+/g) || [240, 240, 240];
-          cachedFg = `${{m[0]}},${{m[1]}},${{m[2]}}`;
+          cachedFg = resolveFg(el, cs);
           cachedBg = resolveBg(el);
         }}
-        for (const ln of lines) {{
-          const l = Math.max(nextClip.l, ln.left);
-          const r = Math.min(nextClip.r, ln.right);
-          const t = Math.max(nextClip.t, ln.top);
-          const b = Math.min(nextClip.b, ln.bottom);
-          if (r - l < 2 || b - t < 2) continue;
-          if (b <= 0 || t >= vh || r <= 0 || l >= vw) continue;
-          const midY = (ln.top + ln.bottom) * 0.5;
-          if (midY < nextClip.t || midY > nextClip.b) continue;
-          const boxL = curBlockBox ? Math.max(nextClip.l, curBlockBox.l) : nextClip.l;
-          const boxR = curBlockBox ? Math.min(nextClip.r, curBlockBox.r) : nextClip.r;
-          const boxB = curBlockBox ? Math.min(nextClip.b, curBlockBox.b) : nextClip.b;
-          frags.push({{
-            blockId: curBlockId,
-            left: l,
-            right: r,
-            boxL,
-            boxR,
-            boxB,
-            midY,
-            align: curAlign,
-            dir: curDir,
-            fg: cachedFg,
-            bg: cachedBg,
-            href,
-            leadSp: ln.leadSp,
-            trailSp: ln.trailSp,
-            txt: ln.txt,
-          }});
-        }}
+
+        const boxClip = curBlockBox ? {{
+          l: Math.max(nextClip.l, curBlockBox.l),
+          r: Math.min(nextClip.r, curBlockBox.r),
+          t: Math.max(nextClip.t, curBlockBox.t),
+          b: Math.min(nextClip.b, curBlockBox.b)
+        }} : nextClip;
+
+        const blk = ensureBlock(curBlockId, curBlockEl || el, boxClip, curAlign, curDir, cachedFg, cachedBg, fontSize);
+        if (!blk) break;
+        if (l < blk.minL) blk.minL = l;
+        if (rr > blk.maxR) blk.maxR = rr;
+        if (t < blk.minT) blk.minT = t;
+        if (b > blk.maxB) blk.maxB = b;
+        if (href && txt.trim()) blk.text += `\x1e${{clean(href)}}\x1f${{txt}}\x1e`;
+        else blk.text += txt;
       }} else if (child.nodeType === 1) {{
-        walk(child, nextClip, curBlockId, curBlockBox, curAlign, curDir, href);
+        if (child.tagName === 'BR') {{
+          const blk = blocks.get(curBlockId);
+          if (blk && blk.text) blk.text += '\x1c';
+        }} else if (child.tagName === 'IMG' || child.tagName === 'PICTURE') {{
+          const ir = child.getBoundingClientRect();
+          if (ir.height >= 16 && ir.bottom > lastImgBottom) lastImgBottom = ir.bottom;
+        }} else {{
+          walk(child, nextClip, curBlockId, curBlockEl, curBlockBox, curAlign, curDir, href);
+        }}
       }}
     }}
   }}
 
-  walk(document.body, {{ l: 0, t: 0, r: vw, b: vh }}, 0, null, 'L', 'L', '');
+  walk(document.body, {{ l: 0, t: 0, r: vw, b: vh }}, 0, document.body, null, 'L', 'L', '');
 
-  // Merge inline fragments ONLY if they belong to the SAME layout block AND sit on the SAME visual line!
-  frags.sort((a, b) => (a.blockId - b.blockId) || (a.midY - b.midY) || (a.left - b.left));
-  const groups = [];
-  for (const f of frags) {{
-    let joined = false;
-    for (let i = groups.length - 1; i >= 0 && i >= groups.length - 4; i--) {{
-      const g = groups[i];
-      if (g.blockId !== f.blockId) break;
-      if (Math.abs(g.midY - f.midY) <= 6) {{
-        const gap = Math.max(f.left - g.right, g.left - f.right);
-        if (gap <= 14) {{
-          g.items.push(f);
-          g.left = Math.min(g.left, f.left);
-          g.right = Math.max(g.right, f.right);
-          g.midY = (g.midY + f.midY) * 0.5;
-          joined = true;
-          break;
-        }}
-      }}
-    }}
-    if (!joined) {{
-      groups.push({{
-        blockId: f.blockId,
-        left: f.left,
-        right: f.right,
-        boxL: f.boxL,
-        boxR: f.boxR,
-        boxB: f.boxB,
-        midY: f.midY,
-        align: f.align,
-        dir: f.dir,
-        fg: f.fg,
-        bg: f.bg,
-        items: [f],
-      }});
-    }}
-  }}
-
-  for (const g of groups) {{
-    if (g.dir === 'R') g.items.sort((a, b) => b.right - a.right);
-    else g.items.sort((a, b) => a.left - b.left);
-
-    let encoded = '';
-    for (let i = 0; i < g.items.length; i++) {{
-      const cur = g.items[i];
-      if (i > 0) {{
-        const prev = g.items[i - 1];
-        const pxGap = g.dir === 'R' ? (prev.left - cur.right) : (cur.left - prev.right);
-        if (pxGap >= 2 || prev.trailSp || cur.leadSp) {{
-          encoded += ' ';
-        }}
-      }}
-      if (cur.href) encoded += `\x1e${{clean(cur.href)}}\x1f${{cur.txt}}\x1e`;
-      else encoded += cur.txt;
-    }}
-    if (!encoded.trim()) continue;
-
-    // Clamp horizontal box strictly within container inner content-box (respects CSS padding & margins!)
-    const drawL = Math.max(g.boxL, g.left);
-    const drawR = Math.min(g.boxR, Math.max(g.right, drawL + 4));
+  for (const blk of blocks.values()) {{
+    if (!blk.text.trim() || !isFinite(blk.minL)) continue;
+    const h = blk.maxB - blk.minT;
+    const hasBox = blk.box && (blk.box.r - blk.box.l) >= 4;
+    const drawL = hasBox ? Math.max(blk.box.l, blk.minL) : blk.minL;
+    const drawR = hasBox ? Math.min(blk.box.r, Math.max(blk.maxR, drawL + 4)) : blk.maxR;
     if (drawR - drawL < 4) continue;
 
-    out.push(`VLN|${{pmX(drawL)}}|${{pmY(g.midY)}}|${{pmX(drawR)}}|${{pmY(g.boxB)}}|${{g.align}}|${{g.dir}}|${{g.fg}}|${{g.bg}}|${{encoded}}`);
+    const cx = (drawL + drawR) * 0.5;
+    const cy = (blk.minT + blk.maxB) * 0.5;
+    if (blk.el && isOccludedByOverlay(blk.el, cx, cy)) continue;
+
+    const isSingle = !blk.text.includes('\x1c') && h <= Math.max(blk.fontSize * 2.2, 34);
+    if (isSingle) {{
+      out.push(`BLK|${{pmX(drawL)}}|${{pmY(cy)}}|${{pmX(drawR)}}|${{pmY(blk.maxB)}}|S|${{blk.align}}|${{blk.dir}}|${{blk.fg}}|${{blk.bg}}|${{blk.text}}`);
+    }} else {{
+      out.push(`BLK|${{pmX(drawL)}}|${{pmY(blk.minT)}}|${{pmX(drawR)}}|${{pmY(blk.maxB)}}|M|${{blk.align}}|${{blk.dir}}|${{blk.fg}}|${{blk.bg}}|${{blk.text}}`);
+    }}
   }}
 
   // 2. Form inputs & textareas (vertically centered inside input box)
   const active = document.activeElement;
-  for (const el of document.querySelectorAll('input, textarea')) {{
+  const inputs = document.querySelectorAll('input, textarea');
+  for (let i = 0; i < inputs.length && i < 60; i++) {{
+    const el = inputs[i];
     const type = (el.type || 'text').toLowerCase();
     if (type === 'hidden' || type === 'checkbox' || type === 'radio') continue;
-    const cs = getComputedStyle(el);
-    if (cs.visibility === 'hidden' || cs.display === 'none') continue;
     const r = el.getBoundingClientRect();
     if (r.width < 6 || r.height < 6) continue;
     if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+    const cs = getComputedStyle(el);
+    if (cs.visibility === 'hidden' || cs.display === 'none') continue;
+    const cx = (r.left + r.right) * 0.5;
+    const cy = (r.top + r.bottom) * 0.5;
+    if (isOccludedByOverlay(el, cx, cy)) continue;
     const isFocused = (el === active);
     let val = type === 'password' ? '*'.repeat((el.value || '').length) : (el.value || '');
-    let fgRgb = '20,20,20';
+    let fgRgb = '-';
     if (!val && el.placeholder && !isFocused) {{
       val = el.placeholder;
       fgRgb = '120,120,120';
     }} else {{
-      const m = (cs.color || '').match(/\d+/g) || [20, 20, 20];
-      fgRgb = `${{m[0]}},${{m[1]}},${{m[2]}}`;
+      fgRgb = resolveFg(el, cs);
     }}
     if (isFocused) val = val + '█';
     if (!val) continue;
     const dir = cs.direction === 'rtl' ? 'R' : 'L';
     const bgRgb = resolveBg(el);
-    const midY = (r.top + r.bottom) * 0.5;
-    out.push(`VLN|${{pmX(r.left + 4)}}|${{pmY(midY)}}|${{pmX(r.right - 4)}}|${{pmY(r.bottom)}}|${{dir}}|${{dir}}|${{fgRgb}}|${{bgRgb}}|${{clean(val)}}`);
+    out.push(`BLK|${{pmX(r.left + 4)}}|${{pmY(cy)}}|${{pmX(r.right - 4)}}|${{pmY(r.bottom)}}|S|${{dir}}|${{dir}}|${{fgRgb}}|${{bgRgb}}|${{clean(val)}}`);
   }}
 
-  if (window.__tgb_txt_active && document.head) {{
+  // Inject transparent-text CSS ONCE (NEVER remove/re-insert during scrolling -> ZERO reflows!)
+  if (window.__tgb_txt_active && !st && document.head) {{
     const ns = document.createElement('style');
     ns.id = '__tgb_txt_style';
     ns.textContent = `*, *::before, *::after, ::placeholder {{ color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }}`;
     document.head.appendChild(ns);
-    if (document.body) void document.body.offsetHeight;
   }}
   return out.join('\n');
 }})()"#

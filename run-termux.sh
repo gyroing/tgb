@@ -8,7 +8,7 @@ FC_CONF="$LIB_DIR/fonts.conf"
 mkdir -p "$LIB_DIR"
 ln -sf "$PREFIX/lib/libc++_shared.so" "$LIB_DIR/libc++_shared.so"
 
-# Provide FontConfig mapping to Android system fonts so Servo renders English & Persian natively in PIX mode
+# Provide universal FontConfig mapping to Android system fonts so Servo renders English & Persian cleanly
 cat > "$FC_CONF" <<EOF
 <?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
@@ -18,6 +18,15 @@ cat > "$FC_CONF" <<EOF
   <dir>$PREFIX/share/fonts</dir>
   <dir>$HOME/.termux</dir>
   <cachedir>$LIB_DIR/fc-cache</cachedir>
+  <match target="pattern">
+    <edit name="family" mode="append" binding="weak">
+      <string>Roboto</string>
+      <string>Noto Naskh Arabic</string>
+      <string>Noto Sans Arabic</string>
+      <string>Noto Naskh Arabic UI</string>
+      <string>Droid Sans</string>
+    </edit>
+  </match>
   <alias>
     <family>sans-serif</family>
     <prefer>

@@ -35,6 +35,7 @@ pub struct HybridCompositor {
     pub rows: usize,
     front: Vec<Cell>,
     back: Vec<Cell>,
+    base_cells: Vec<Cell>,
     out: Vec<u8>,
     force_full: bool,
     clear_screen: bool,
@@ -48,6 +49,7 @@ impl HybridCompositor {
             rows,
             front: vec![Cell::default(); len],
             back: vec![Cell::default(); len],
+            base_cells: vec![Cell::default(); len],
             out: Vec::with_capacity(len * 20),
             force_full: true,
             clear_screen: true,
@@ -65,6 +67,8 @@ impl HybridCompositor {
         self.front.resize(len, Cell::default());
         self.back.clear();
         self.back.resize(len, Cell::default());
+        self.base_cells.clear();
+        self.base_cells.resize(len, Cell::default());
         self.force_full = true;
         self.clear_screen = true;
     }
@@ -135,6 +139,7 @@ impl HybridCompositor {
                     };
                 }
             }
+            self.base_cells.copy_from_slice(&self.back);
             return;
         }
 
@@ -208,6 +213,14 @@ impl HybridCompositor {
                     rtl_guard: false,
                 };
             }
+        }
+        self.base_cells.copy_from_slice(&self.back);
+    }
+
+    /// Instantly restores the last octant-rendered pixel frame without re-running 127-step clustering.
+    pub fn restore_base_cells(&mut self) {
+        if self.base_cells.len() == self.back.len() {
+            self.back.copy_from_slice(&self.base_cells);
         }
     }
 
