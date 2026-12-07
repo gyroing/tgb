@@ -22,17 +22,22 @@ pub fn viewport_for_term(
     zoom_pct: u16,
 ) -> PhysicalSize<u32> {
     let z = (zoom_pct as u64).clamp(50, 250);
-    // Mobile mode ALWAYS stays in true phone CSS width (390px at 100% zoom) so @media mobile layouts
-    // trigger even when Termux font is shrunk to 100+ cols, giving razor-sharp 1:2 subpixel density!
-    let base_w: u64 = if mobile {
-        390
-    } else {
-        ((cols as u64) * 12).clamp(1024, 1600)
-    };
-    let css_w = ((base_w * 100) / z).clamp(240, 1920);
     let sub_w = (cols as u64 * 2).max(1);
     let sub_h = (view_rows as u64 * 4).max(1);
-    let css_h = ((css_w * sub_h) / sub_w).clamp(180, 2400);
+    // Unlocked from 390px:
+    // - MOB mode tracks terminal subpixel width 1:1 from 320px..760px (stays below 768px desktop breakpoint)
+    // - DSK mode tracks terminal subpixel width 1:1 from 1024px..1920px
+    let base_w: u64 = if mobile {
+        sub_w.clamp(320, 760)
+    } else {
+        sub_w.clamp(1024, 1920)
+    };
+    let css_w = ((base_w * 100) / z).clamp(240, 1920);
+    let css_h = if css_w == sub_w {
+        sub_h.clamp(180, 2400)
+    } else {
+        ((css_w * sub_h) / sub_w).clamp(180, 2400)
+    };
     PhysicalSize::new(css_w as u32, css_h as u32)
 }
 

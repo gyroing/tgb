@@ -99,75 +99,34 @@ impl HybridCompositor {
         if cols == 0 || avail_rows == 0 {
             return;
         }
-        let dst_w = (cols * 2).max(1) as u64;
-        let dst_h = (avail_rows * 4).max(1) as u64;
-        let w64 = width as u64;
-        let h64 = height as u64;
-        let max_x = (width - 1) as u64;
-        let max_y = (height - 1) as u64;
+        let dst_w = (cols * 2).max(1);
+        let dst_h = (avail_rows * 4).max(1);
+        let is_exact_1to1 = width == dst_w && height == dst_h;
 
-        // Precompute exact subpixel-center X coordinates for every column (crisp font stems, zero blur)
-        let mut sx_lut = Vec::with_capacity(cols * 2);
-        for c in 0..(cols * 2) {
-            let sx = (((c as u64 * 2 + 1) * w64) / (dst_w * 2)).min(max_x) as usize;
-            sx_lut.push(sx);
-        }
-
-        for row in 0..avail_rows {
-            let dst_row = row + row_offset;
-            let row_cell_base = dst_row * cols;
-            let mut sy_lut = [0usize; 4];
-            for dy in 0..4 {
-                let sy = ((((row * 4 + dy) as u64 * 2 + 1) * h64) / (dst_h * 2)).min(max_y) as usize;
-                sy_lut[dy] = sy * width;
-            }
-
-            for col in 0..cols {
-                let sx0 = sx_lut[col * 2];
-                let sx1 = sx_lut[col * 2 + 1];
-
-                let mut block = [[0u8; 3]; 8];
-                let mut min_r = 255u8;
-                let mut max_r = 0u8;
-                let mut min_g = 255u8;
-                let mut max_g = 0u8;
-                let mut min_b = 255u8;
-                let mut max_b = 0u8;
-
-                for dy in 0..4 {
-                    let ra = sy_lut[dy];
-                    for dx in 0..2 {
-                        let i1 = (ra + if dx == 0 { sx0 } else { sx1 }) * 4;
-                        let (r, g, b) = if i1 + 2 < rgba.len() {
-                            (rgba[i1], rgba[i1 + 1], rgba[i1 + 2])
-                        } else {
-                            (0, 0, 0)
-                        };
-                        block[dy * 2 + dx] = [r, g, b];
-                        if r < min_r { min_r = r; }
-                        if r > max_r { max_r = r; }
-                        if g < min_g { min_g = g; }
-                        if g > max_g { max_g = g; }
-                        if b < min_b { min_b = b; }
-                        if b > max_b { max_b = b; }
+        if is_exact_1to1 {
+            // Fast 1:1 direct subpixel mapping (zero resampling loss, razor-sharp fonts!)
+            for row in 0..avail_rows {
+                let dst_row = row + row_offset;
+                let row_cell_base = dst_row * cols;
+                let by = row * 4;
+                for col in 0..cols {
+                    let bx = col * 2;
+                    let mut block = [[0u8; 3]; 8];
+                    for dy in 0..4 {
+                        let rbase = (by + dy) * width + bx;
+                        let i0 = rbase * 4;
+                        let i1 = (rbase + 1) * 4;
+                        if i1 + 2 < rgba.len() {
+                            block[dy * 2] = [rgba[i0], rgba[i0 + 1], rgba[i0 + 2]];
+                            block[dy * 2 + 1] = [rgba[i1], rgba[i1 + 1], rgba[i1 + 2]];
+                        }
                     }
-                }
-
-                let dr = (max_r - min_r) as u32;
-                let dg = (max_g - min_g) as u32;
-                let db = (max_b - min_b) as u32;
-                // Default exact-36 threshold: flat regions emit solid space; detailed cells run 127-step exact octant clustering!
-                if dr * dr + dg * dg + db * db <= 36 {
-                    let bg = (block[0][0], block[0][1], block[0][2]);
-                    self.back[row_cell_base + col] = Cell {
-                        ch: ' ',
-                        fg: bg,
-                        bg,
-                        rtl_guard: false,
-                    };
-                } else {
                     let (mask, fg, bg) = render::cluster_octant_exact(&block);
-                    let ch = char::from_u32(render::mask_to_octant(mask)).unwrap_or(' ');
+                    let ch = if mask == 0 {
+                        ' '
+                    } else {
+                        char::from_u32(render::mask_to_octant(mask)).unwrap_or(' ')
+                    };
                     self.back[row_cell_base + col] = Cell {
                         ch,
                         fg,
@@ -175,6 +134,79 @@ impl HybridCompositor {
                         rtl_guard: false,
                     };
                 }
+            }
+            return;
+        }
+
+        // Area Box-Filter downscaler (preserves thin font stems & Persian dots when viewport > terminal subpixels)
+        let dst_w64 = dst_w as u64;
+        let dst_h64 = dst_h as u64;
+        let w64 = width as u64;
+        let h64 = height as u64;
+
+        let mut x_ranges = Vec::with_capacity(dst_w);
+        for cx in 0..dst_w {
+            let x0 = ((cx as u64 * w64) / dst_w64).min(w64 - 1) as usize;
+            let x1 = (((cx as u64 + 1) * w64) / dst_w64).clamp(x0 as u64 + 1, w64) as usize;
+            x_ranges.push((x0, x1));
+        }
+
+        for row in 0..avail_rows {
+            let dst_row = row + row_offset;
+            let row_cell_base = dst_row * cols;
+            let mut y_ranges = [(0usize, 1usize); 4];
+            for dy in 0..4 {
+                let cy = (row * 4 + dy) as u64;
+                let y0 = ((cy * h64) / dst_h64).min(h64 - 1) as usize;
+                let y1 = (((cy + 1) * h64) / dst_h64).clamp(y0 as u64 + 1, h64) as usize;
+                y_ranges[dy] = (y0, y1);
+            }
+
+            for col in 0..cols {
+                let mut block = [[0u8; 3]; 8];
+                for dy in 0..4 {
+                    let (y0, y1) = y_ranges[dy];
+                    let y_step = ((y1 - y0) / 3).max(1);
+                    for dx in 0..2 {
+                        let (x0, x1) = x_ranges[col * 2 + dx];
+                        let x_step = ((x1 - x0) / 3).max(1);
+                        let (mut sr, mut sg, mut sb, mut cnt) = (0u32, 0u32, 0u32, 0u32);
+                        let mut sy = y0;
+                        while sy < y1 {
+                            let row_off = sy * width;
+                            let mut sx = x0;
+                            while sx < x1 {
+                                let idx = (row_off + sx) * 4;
+                                if idx + 2 < rgba.len() {
+                                    sr += rgba[idx] as u32;
+                                    sg += rgba[idx + 1] as u32;
+                                    sb += rgba[idx + 2] as u32;
+                                    cnt += 1;
+                                }
+                                sx += x_step;
+                            }
+                            sy += y_step;
+                        }
+                        block[dy * 2 + dx] = if cnt > 0 {
+                            [(sr / cnt) as u8, (sg / cnt) as u8, (sb / cnt) as u8]
+                        } else {
+                            [0, 0, 0]
+                        };
+                    }
+                }
+
+                let (mask, fg, bg) = render::cluster_octant_exact(&block);
+                let ch = if mask == 0 {
+                    ' '
+                } else {
+                    char::from_u32(render::mask_to_octant(mask)).unwrap_or(' ')
+                };
+                self.back[row_cell_base + col] = Cell {
+                    ch,
+                    fg,
+                    bg,
+                    rtl_guard: false,
+                };
             }
         }
     }

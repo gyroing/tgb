@@ -381,7 +381,7 @@ fn cluster_fast_n(px: &[[u8; 3]], n: usize) -> (u8, (u8, u8, u8), (u8, u8, u8)) 
 #[inline]
 pub fn cluster_octant_fast(px: &[[u8; 3]; 8]) -> (u8, (u8, u8, u8), (u8, u8, u8)) {
     let (mask, fg, bg) = cluster_fast_n(px, 8);
-    if matches!(mask, 0x01 | 0x02 | 0x14 | 0x28 | 0x40 | 0x80) {
+    if matches!(mask, 0x01 | 0x02 | 0x03 | 0x14 | 0x28 | 0x3F | 0x40 | 0x80) {
         return (!mask, bg, fg);
     }
     (mask, fg, bg)
@@ -405,15 +405,22 @@ pub fn cluster_braille_fast(px: &[[u8; 3]; 8]) -> (u8, (u8, u8, u8), (u8, u8, u8
 pub fn cluster_octant_exact(px: &[[u8; 3]; 8]) -> (u8, (u8, u8, u8), (u8, u8, u8)) {
     const INV420: [u64; 8] = [0, 420, 210, 140, 105, 84, 70, 60];
     let p0 = px[0];
-    let mut flat = true;
+    let (mut min_r, mut max_r) = (p0[0], p0[0]);
+    let (mut min_g, mut max_g) = (p0[1], p0[1]);
+    let (mut min_b, mut max_b) = (p0[2], p0[2]);
     let (mut tot_r, mut tot_g, mut tot_b) = (0u64, 0u64, 0u64);
     for p in px {
-        if *p != p0 { flat = false; }
+        if p[0] < min_r { min_r = p[0]; } else if p[0] > max_r { max_r = p[0]; }
+        if p[1] < min_g { min_g = p[1]; } else if p[1] > max_g { max_g = p[1]; }
+        if p[2] < min_b { min_b = p[2]; } else if p[2] > max_b { max_b = p[2]; }
         tot_r += p[0] as u64; tot_g += p[1] as u64; tot_b += p[2] as u64;
     }
-    if flat {
-        let c = (p0[0], p0[1], p0[2]);
-        return (0, c, c);
+    let dr = (max_r - min_r) as u32;
+    let dg = (max_g - min_g) as u32;
+    let db = (max_b - min_b) as u32;
+    if dr * dr + dg * dg + db * db <= 36 {
+        let avg = (((tot_r + 4) >> 3) as u8, ((tot_g + 4) >> 3) as u8, ((tot_b + 4) >> 3) as u8);
+        return (0, avg, avg);
     }
 
     let (mut best_mask, mut best_score, mut best_s1, mut best_n1) = (0u8, 0u64, (0u64, 0u64, 0u64), 1u64);
@@ -437,7 +444,8 @@ pub fn cluster_octant_exact(px: &[[u8; 3]; 8]) -> (u8, (u8, u8, u8), (u8, u8, u8
     let fg = (((best_s1.0 + best_n1 / 2) / best_n1) as u8, ((best_s1.1 + best_n1 / 2) / best_n1) as u8, ((best_s1.2 + best_n1 / 2) / best_n1) as u8);
     let bg = ((((tot_r - best_s1.0) + n2 / 2) / n2) as u8, (((tot_g - best_s1.1) + n2 / 2) / n2) as u8, (((tot_b - best_s1.2) + n2 / 2) / n2) as u8);
     if fg == bg { return (0, bg, bg); }
-    if matches!(best_mask, 0x01 | 0x02 | 0x14 | 0x28 | 0x40 | 0x80) {
+    // Invert 6 unencoded masks + 0x03 (U+1FB82) & 0x3F (U+1FB85) so 1FBxx is never emitted
+    if matches!(best_mask, 0x01 | 0x02 | 0x03 | 0x14 | 0x28 | 0x3F | 0x40 | 0x80) {
         return (!best_mask, bg, fg);
     }
     (best_mask, fg, bg)
