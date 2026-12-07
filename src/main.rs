@@ -499,7 +499,7 @@ fn main() {
                 }
                 TermEvent::ContextMenu => {
                     let (px, py) = last_cursor_px;
-                    engine.send_mouse_click(px, py, MouseButton::Right);
+                    engine.send_mouse_click(px, py, MouseButton::Secondary);
                 }
                 TermEvent::Escape => {
                     if ui_mode == UiMode::VideoPlayer {
@@ -643,7 +643,7 @@ fn main() {
                         let (px, py) =
                             cell_to_viewport_px(col, row, bar_rows, cols, view_rows, view_size);
                         last_cursor_px = (px, py);
-                        engine.send_mouse_click(px, py, MouseButton::Right);
+                        engine.send_mouse_click(px, py, MouseButton::Secondary);
                     }
                 }
                 TermEvent::Click(col, row) => {
@@ -689,7 +689,7 @@ fn main() {
                             cell_to_viewport_px(col, row, bar_rows, cols, view_rows, view_size);
                         last_cursor_px = (px, py);
                         // 100% Native Servo hit-test + trusted click (works on cookie iframes, Shadow DOM, nested elements & text inputs!)
-                        engine.send_mouse_click(px, py, MouseButton::Left);
+                        engine.send_mouse_click(px, py, MouseButton::Primary);
                         cursor_check_at = Some(Instant::now() + Duration::from_millis(90));
                     }
                 }
