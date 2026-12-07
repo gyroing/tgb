@@ -2085,7 +2085,7 @@ fn main() {
             let cur_url = &engine.active_tab().url;
             let tab_tag = format!("T{}/{}", engine.active + 1, engine.len());
             let wasm_tag = if wasm_srv.is_running() { "WASM" } else { "OFF" };
-            let mode_tag = if overlay.enabled { "V55-TXT" } else { "V55-PIX" };
+            let mode_tag = if overlay.enabled { "V56-TXT" } else { "V56-PIX" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
             let z = engine.active_tab().zoom;
             let z_tag = if z != 100 { format!("|{}%", z) } else { String::new() };
