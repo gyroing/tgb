@@ -6,33 +6,24 @@ use std::time::{Duration, Instant};
 use dpi::PhysicalSize;
 use euclid::{Point2D, Rect, Size2D};
 use servo::{
-    JSValue, RenderingContext, Servo, SoftwareRenderingContext, WebView, WebViewBuilder,
-    WebViewDelegate,
+    DevicePoint, InputEvent, Key, KeyState, KeyboardEvent, Modifiers, MouseButton,
+    MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NamedKey, RenderingContext, Servo,
+    SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate, WheelDelta, WheelEvent,
+    WheelMode,
 };
 use url::Url;
 
-/// Exact Character-Grid Proportional Viewport sent directly to Servo:
-/// - Mobile mode (default): 1 col = 8 CSS px, 1 row = 16 CSS px (1:2 Octant cell ratio).
-/// - Desktop mode (`m`): 1 col = 14 CSS px (min 980px), height preserves exact `(cols*2):(view_rows*4)` ratio.
-/// - Zoom (`+`/`-`/`0`): scales CSS width & height inversely so images and text genuinely reflow.
-pub fn viewport_for_term(
-    cols: usize,
-    view_rows: usize,
-    mobile: bool,
-    zoom_pct: u16,
-) -> PhysicalSize<u32> {
-    let z = (zoom_pct as u64).clamp(50, 250);
+/// Exact 1:1 subpixel viewport for razor-sharp Octant rendering:
+/// - MOB mode: tracks terminal subpixel width 1:1 from 320px..760px (below 768px desktop breakpoint).
+/// - DSK mode: tracks terminal subpixel width 1:1 from 1024px..1920px.
+pub fn viewport_for_term(cols: usize, view_rows: usize, mobile: bool) -> PhysicalSize<u32> {
     let sub_w = (cols as u64 * 2).max(1);
     let sub_h = (view_rows as u64 * 4).max(1);
-    // Unlocked from 390px:
-    // - MOB mode tracks terminal subpixel width 1:1 from 320px..760px (stays below 768px desktop breakpoint)
-    // - DSK mode tracks terminal subpixel width 1:1 from 1024px..1920px
-    let base_w: u64 = if mobile {
+    let css_w: u64 = if mobile {
         sub_w.clamp(320, 760)
     } else {
         sub_w.clamp(1024, 1920)
     };
-    let css_w = ((base_w * 100) / z).clamp(240, 1920);
     let css_h = if css_w == sub_w {
         sub_h.clamp(180, 2400)
     } else {
@@ -48,14 +39,13 @@ pub fn cell_to_viewport_px(
     cols: usize,
     view_rows: usize,
     vp: PhysicalSize<u32>,
-) -> (usize, usize) {
+) -> (f32, f32) {
     let vr = row.saturating_sub(bar_rows);
-    let px = ((col as u64 * vp.width as u64 + vp.width as u64 / 2) / (cols as u64).max(1)) as usize;
-    let py =
-        ((vr as u64 * vp.height as u64 + vp.height as u64 / 2) / (view_rows as u64).max(1)) as usize;
+    let px = ((col as f64 + 0.5) * vp.width as f64) / (cols as f64).max(1.0);
+    let py = ((vr as f64 + 0.5) * vp.height as f64) / (view_rows as f64).max(1.0);
     (
-        px.min(vp.width.saturating_sub(1) as usize),
-        py.min(vp.height.saturating_sub(1) as usize),
+        (px as f32).clamp(0.0, vp.width.saturating_sub(1) as f32),
+        (py as f32).clamp(0.0, vp.height.saturating_sub(1) as f32),
     )
 }
 
@@ -68,7 +58,6 @@ pub fn fast_frame_hash(rgba: &[u8], w: usize, h: usize) -> u64 {
     if len < 4 {
         return hash;
     }
-    // Sample ~1024 evenly spaced pixels across the entire frame (< 0.05ms on ARM64)
     let step = ((len / 4) / 1024).max(1) * 4;
     let mut i = 0;
     while i + 3 < len {
@@ -99,11 +88,9 @@ pub struct BrowserTab {
     pub ctx_gen: u64,
     pub webview: WebView,
     pub url: String,
+    pub title: String,
     pub size: PhysicalSize<u32>,
-    pub muted: bool,
     pub zoom: u16,
-    pub back_stack: Vec<String>,
-    pub forward_stack: Vec<String>,
     pub nav_grace_until: Instant,
 }
 
@@ -116,7 +103,6 @@ pub struct BrowserEngine {
     next_id: u64,
     pub active_tab_id: Arc<AtomicU64>,
     pub frame_ready: Arc<AtomicBool>,
-    pub pending_restore_scroll: Option<i32>,
 }
 
 impl BrowserEngine {
@@ -140,7 +126,6 @@ impl BrowserEngine {
             next_id: 1,
             active_tab_id,
             frame_ready,
-            pending_restore_scroll: None,
         };
         eng.new_tab(servo, initial_url, size);
         eng
@@ -170,6 +155,7 @@ impl BrowserEngine {
         tab_id: u64,
         raw_url: &str,
         size: PhysicalSize<u32>,
+        zoom: u16,
     ) -> WebView {
         let parsed = Url::parse(raw_url).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
         let delegate = Rc::new(TabDelegate {
@@ -182,6 +168,10 @@ impl BrowserEngine {
             .delegate(delegate)
             .build();
         wv.resize(size);
+        wv.set_focused(true);
+        if zoom != 100 {
+            wv.set_page_zoom(zoom as f32 / 100.0);
+        }
         wv
     }
 
@@ -189,32 +179,25 @@ impl BrowserEngine {
         let id = self.next_id;
         self.next_id += 1;
         self.active_tab_id.store(id, Ordering::SeqCst);
-        let webview = self.build_webview(servo, id, raw_url, size);
+        let webview = self.build_webview(servo, id, raw_url, size, 100);
         self.tabs.push(BrowserTab {
             id,
             ctx_gen: self.ctx_gen,
             webview,
             url: raw_url.to_string(),
+            title: String::new(),
             size,
-            muted: false,
             zoom: 100,
-            back_stack: Vec::new(),
-            forward_stack: Vec::new(),
-            nav_grace_until: Instant::now() + Duration::from_millis(2000),
+            nav_grace_until: Instant::now() + Duration::from_millis(1200),
         });
         self.active = self.tabs.len() - 1;
         self.sync_active_id();
     }
 
     /// Rebuilds the SoftwareRenderingContext AND active WebView at exact `size` so WebRender's
-    /// internal GL viewport ALWAYS matches `size` 100% edge-to-edge (eliminates the Servo
-    /// top-left corner freeze bug on keyboard hide, font resize, zoom, and MOB/DSK toggle).
-    pub fn rebuild_surface_for_size(
-        &mut self,
-        servo: &Servo,
-        size: PhysicalSize<u32>,
-        saved_scroll_y: i32,
-    ) {
+    /// internal GL viewport ALWAYS matches `size` 100% edge-to-edge on resize / MOB-DSK switch.
+    pub fn rebuild_surface_for_size(&mut self, servo: &Servo, size: PhysicalSize<u32>) {
+        self.sync_native_metadata();
         if let Ok(fresh_ctx) = SoftwareRenderingContext::new(size) {
             self.ctx = Rc::new(fresh_ctx);
             self.ctx_size = size;
@@ -227,25 +210,20 @@ impl BrowserEngine {
         let active_idx = self.active;
         let tab_id = self.tabs[active_idx].id;
         let cur_url = self.tabs[active_idx].url.clone();
-        let new_wv = self.build_webview(servo, tab_id, &cur_url, size);
+        let cur_zoom = self.tabs[active_idx].zoom;
+        let new_wv = self.build_webview(servo, tab_id, &cur_url, size, cur_zoom);
         let tab = &mut self.tabs[active_idx];
         tab.webview = new_wv;
         tab.ctx_gen = self.ctx_gen;
         tab.size = size;
-        tab.nav_grace_until = Instant::now() + Duration::from_millis(2200);
-        self.pending_restore_scroll = if saved_scroll_y > 0 {
-            Some(saved_scroll_y)
-        } else {
-            None
-        };
+        tab.nav_grace_until = Instant::now() + Duration::from_millis(1500);
         self.sync_active_id();
         self.frame_ready.store(true, Ordering::SeqCst);
     }
 
-    /// Ensures the active tab is bound to the current `ctx_gen` and `size` (used after switching tabs).
     pub fn ensure_active_matches_size(&mut self, servo: &Servo, size: PhysicalSize<u32>) {
         if self.ctx_size != size {
-            self.rebuild_surface_for_size(servo, size, 0);
+            self.rebuild_surface_for_size(servo, size);
             return;
         }
         let need_rebind = {
@@ -256,119 +234,165 @@ impl BrowserEngine {
             let active_idx = self.active;
             let tab_id = self.tabs[active_idx].id;
             let cur_url = self.tabs[active_idx].url.clone();
-            let new_wv = self.build_webview(servo, tab_id, &cur_url, size);
+            let cur_zoom = self.tabs[active_idx].zoom;
+            let new_wv = self.build_webview(servo, tab_id, &cur_url, size, cur_zoom);
             let tab = &mut self.tabs[active_idx];
             tab.webview = new_wv;
             tab.ctx_gen = self.ctx_gen;
             tab.size = size;
-            tab.nav_grace_until = Instant::now() + Duration::from_millis(2000);
+            tab.nav_grace_until = Instant::now() + Duration::from_millis(1200);
+        } else {
+            self.tabs[self.active].webview.set_focused(true);
         }
         self.sync_active_id();
         self.frame_ready.store(true, Ordering::SeqCst);
     }
 
-    pub fn navigate_active(
-        &mut self,
-        servo: &Servo,
-        new_url: &str,
-        size: PhysicalSize<u32>,
-        record_back: bool,
-    ) {
-        let old_url = self.tabs[self.active].url.clone();
-        if record_back && !old_url.is_empty() && old_url != new_url && old_url != "about:blank" {
-            self.tabs[self.active].back_stack.push(old_url.clone());
-            self.tabs[self.active].forward_stack.clear();
-        }
-
-        let can_js_nav = (old_url.starts_with("http://") || old_url.starts_with("https://"))
-            && (new_url.starts_with("http://") || new_url.starts_with("https://"))
-            && self.tabs[self.active].ctx_gen == self.ctx_gen
-            && self.tabs[self.active].size == size;
-
-        if can_js_nav {
-            let esc = new_url.replace('\\', "\\\\").replace('\'', "\\'");
-            let tab = &mut self.tabs[self.active];
-            tab.url = new_url.to_string();
-            tab.size = size;
-            tab.nav_grace_until = Instant::now() + Duration::from_millis(2500);
-            let js = if record_back {
-                format!("window.location.assign('{}');", esc)
-            } else {
-                format!("window.location.replace('{}');", esc)
-            };
-            tab.webview.evaluate_javascript(js, |_| {});
-        } else {
-            let tab_id = self.tabs[self.active].id;
-            let new_wv = self.build_webview(servo, tab_id, new_url, size);
-            let tab = &mut self.tabs[self.active];
-            tab.webview = new_wv;
-            tab.ctx_gen = self.ctx_gen;
-            tab.url = new_url.to_string();
-            tab.size = size;
-            tab.nav_grace_until = Instant::now() + Duration::from_millis(2500);
-        }
-        self.sync_active_id();
-    }
-
-    pub fn sync_observed_url(&mut self, observed: &str) -> bool {
-        if observed.is_empty() || observed == "about:blank" {
-            return false;
-        }
+    /// Native Servo navigation via `WebView::load(url)` — ZERO JS!
+    pub fn navigate_active(&mut self, new_url: &str) {
+        let Ok(parsed) = Url::parse(new_url) else {
+            return;
+        };
         let tab = &mut self.tabs[self.active];
-        if Instant::now() < tab.nav_grace_until {
-            return false;
-        }
-        if tab.url != observed {
-            if !tab.url.is_empty() && tab.url != "about:blank" {
-                if tab.back_stack.last().map(|s| s.as_str()) != Some(tab.url.as_str()) {
-                    tab.back_stack.push(tab.url.clone());
-                }
-            }
-            tab.url = observed.to_string();
-            return true;
-        }
-        false
+        tab.url = parsed.to_string();
+        tab.nav_grace_until = Instant::now() + Duration::from_millis(1200);
+        tab.webview.load(parsed);
+        tab.webview.set_focused(true);
+        self.frame_ready.store(true, Ordering::SeqCst);
     }
 
-    pub fn go_back(&mut self, servo: &Servo, size: PhysicalSize<u32>) -> bool {
-        if let Some(target) = self.tabs[self.active].back_stack.pop() {
-            let cur = self.tabs[self.active].url.clone();
-            if !cur.is_empty() && cur != "about:blank" {
-                self.tabs[self.active].forward_stack.push(cur);
-            }
-            self.navigate_active(servo, &target, size, false);
+    /// Native Servo history back/forward/reload — ZERO JS!
+    pub fn go_back(&mut self) -> bool {
+        let tab = &mut self.tabs[self.active];
+        if tab.webview.can_go_back() {
+            tab.nav_grace_until = Instant::now() + Duration::from_millis(1000);
+            tab.webview.go_back(1);
+            self.frame_ready.store(true, Ordering::SeqCst);
             true
         } else {
-            let tab = &mut self.tabs[self.active];
-            tab.nav_grace_until = Instant::now() + Duration::from_millis(1500);
-            tab.webview
-                .evaluate_javascript("window.history.back();".to_string(), |_| {});
             false
         }
     }
 
-    pub fn go_forward(&mut self, servo: &Servo, size: PhysicalSize<u32>) -> bool {
-        if let Some(target) = self.tabs[self.active].forward_stack.pop() {
-            let cur = self.tabs[self.active].url.clone();
-            if !cur.is_empty() && cur != "about:blank" {
-                self.tabs[self.active].back_stack.push(cur);
-            }
-            self.navigate_active(servo, &target, size, false);
+    pub fn go_forward(&mut self) -> bool {
+        let tab = &mut self.tabs[self.active];
+        if tab.webview.can_go_forward() {
+            tab.nav_grace_until = Instant::now() + Duration::from_millis(1000);
+            tab.webview.go_forward(1);
+            self.frame_ready.store(true, Ordering::SeqCst);
             true
         } else {
-            let tab = &mut self.tabs[self.active];
-            tab.nav_grace_until = Instant::now() + Duration::from_millis(1500);
-            tab.webview
-                .evaluate_javascript("window.history.forward();".to_string(), |_| {});
             false
         }
     }
 
     pub fn reload_active(&mut self) {
         let tab = &mut self.tabs[self.active];
-        tab.nav_grace_until = Instant::now() + Duration::from_millis(2000);
-        tab.webview
-            .evaluate_javascript("window.location.reload();".to_string(), |_| {});
+        tab.nav_grace_until = Instant::now() + Duration::from_millis(1000);
+        tab.webview.reload();
+        self.frame_ready.store(true, Ordering::SeqCst);
+    }
+
+    /// Native Servo page zoom — instant reflow with ZERO reload and ZERO JS!
+    pub fn set_zoom(&mut self, zoom_pct: u16) -> u16 {
+        let z = zoom_pct.clamp(50, 250);
+        let tab = &mut self.tabs[self.active];
+        tab.zoom = z;
+        tab.webview.set_page_zoom(z as f32 / 100.0);
+        self.frame_ready.store(true, Ordering::SeqCst);
+        z
+    }
+
+    /// Reads current URL & title directly from Servo's native `WebView::url()` / `page_title()` — ZERO JS!
+    pub fn sync_native_metadata(&mut self) -> Option<String> {
+        let tab = &mut self.tabs[self.active];
+        if let Some(t) = tab.webview.page_title() {
+            tab.title = t;
+        }
+        if Instant::now() < tab.nav_grace_until {
+            return None;
+        }
+        if let Some(u) = tab.webview.url() {
+            let s = u.to_string();
+            if !s.is_empty() && s != "about:blank" && s != tab.url {
+                tab.url = s.clone();
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    /// Detects natively whether Servo's hit-tested cursor is a text I-beam (`Cursor::Text` / `IBeam`).
+    pub fn cursor_is_text(&self) -> bool {
+        let dbg = format!("{:?}", self.active_tab().webview.cursor()).to_ascii_lowercase();
+        dbg.contains("text") || dbg.contains("ibeam")
+    }
+
+    /// Native Servo hit-tested mouse click (resolves z-index, Shadow DOM, nested elements & cross-origin iframes!).
+    pub fn send_mouse_click(&self, px: f32, py: f32, button: MouseButton) {
+        let wv = &self.active_tab().webview;
+        let pt = DevicePoint::new(px, py).into();
+        wv.set_focused(true);
+        wv.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(pt)));
+        wv.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
+            MouseButtonAction::Down,
+            button,
+            pt,
+        )));
+        wv.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
+            MouseButtonAction::Up,
+            button,
+            pt,
+        )));
+        self.frame_ready.store(true, Ordering::SeqCst);
+    }
+
+    /// Native Servo wheel scroll at `(px, py)` (scrolls main page OR scrollable modals/iframes under pointer!).
+    /// Positive `dy` scrolls DOWN the page (mapped to negative Servo `WheelDelta.y`).
+    pub fn send_wheel_scroll(&self, px: f32, py: f32, dx: f64, dy: f64) {
+        let wv = &self.active_tab().webview;
+        let pt = DevicePoint::new(px, py).into();
+        let delta = WheelDelta {
+            x: -dx,
+            y: -dy,
+            z: 0.0,
+            mode: WheelMode::DeltaPixel,
+        };
+        wv.notify_input_event(InputEvent::Wheel(WheelEvent::new(
+            delta,
+            pt,
+            Modifiers::empty(),
+        )));
+        self.frame_ready.store(true, Ordering::SeqCst);
+    }
+
+    /// Native Servo keyboard press+release with optional modifiers (handles text input, caret, Enter, Tab, etc.).
+    pub fn send_key(&self, key: Key, modifiers: Modifiers) {
+        let wv = &self.active_tab().webview;
+        wv.set_focused(true);
+        let mut down = KeyboardEvent::from_state_and_key(KeyState::Down, key.clone());
+        down.event.modifiers = modifiers;
+        let mut up = KeyboardEvent::from_state_and_key(KeyState::Up, key);
+        up.event.modifiers = modifiers;
+        wv.notify_input_event(InputEvent::Keyboard(down));
+        wv.notify_input_event(InputEvent::Keyboard(up));
+        self.frame_ready.store(true, Ordering::SeqCst);
+    }
+
+    pub fn send_named_key(&self, named: NamedKey, modifiers: Modifiers) {
+        self.send_key(Key::Named(named), modifiers);
+    }
+
+    pub fn send_char(&self, ch: char, modifiers: Modifiers) {
+        self.send_key(Key::Character(ch.to_string()), modifiers);
+    }
+
+    pub fn send_text_string(&self, text: &str) {
+        for ch in text.chars() {
+            if !ch.is_control() {
+                self.send_char(ch, Modifiers::empty());
+            }
+        }
     }
 
     pub fn read_frame(&mut self, size: PhysicalSize<u32>) -> Option<(Vec<u8>, usize, usize)> {
@@ -380,29 +404,9 @@ impl BrowserEngine {
         if let Some(img) = self.ctx.read_to_image(rect.into()) {
             let iw = img.width() as usize;
             let ih = img.height() as usize;
-            if let Some(sy) = self.pending_restore_scroll.take() {
-                self.active_tab().webview.evaluate_javascript(
-                    format!("window.scrollTo(0, {});", sy),
-                    |_| {},
-                );
-            }
             return Some((img.as_raw().to_vec(), iw, ih));
         }
         None
-    }
-
-    pub fn query_scroll_y(&self, out_slot: &Arc<std::sync::atomic::AtomicI32>) {
-        let slot = Arc::clone(out_slot);
-        self.active_tab().webview.evaluate_javascript(
-            "String(Math.round(window.scrollY || document.documentElement.scrollTop || 0))".to_string(),
-            move |res| {
-                if let Ok(JSValue::String(s)) = res {
-                    if let Ok(v) = s.trim().parse::<i32>() {
-                        slot.store(v, Ordering::SeqCst);
-                    }
-                }
-            },
-        );
     }
 
     pub fn close_active(&mut self) -> bool {
@@ -413,6 +417,7 @@ impl BrowserEngine {
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
+        self.tabs[self.active].webview.set_focused(true);
         self.sync_active_id();
         true
     }
