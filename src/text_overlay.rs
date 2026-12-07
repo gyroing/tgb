@@ -98,30 +98,35 @@ impl TextOverlay {
     }
 
     /// Protocol per line:
+    /// - Optional repaint signal: `REPAINT` (triggers fresh Servo pixel frame after CSS injection)
     /// - Image obstacle: `IMG|x0_pm|y0_pm|x1_pm|y1_pm`
     /// - Text block:     `BLK|x0_pm|y0_pm|x1_pm|y1_pm|mode|align|dir|fg_rgb|bg_rgb|encoded_text`
     ///   where `mode` is `S` (single-line, y0_pm = midY) or `M` (multi-line, y0_pm..y1_pm).
-    ///   `fg_rgb` can be `-` (auto-contrast in compositor) or `r,g,b`.
-    ///   Inline links in `encoded_text` are `\x1e<href>\x1f<text>\x1e`; explicit `<br>` is `\x1c`.
+    /// Returns `true` if the payload requested a Servo pixel repaint.
     pub fn load_from_wire(
         &mut self,
         payload: &str,
         cols: usize,
         view_rows: usize,
         row_offset: usize,
-    ) {
+    ) -> bool {
         self.spans.clear();
         self.links.clear();
         if !self.enabled || cols < 4 || view_rows == 0 {
-            return;
+            return false;
         }
 
+        let mut want_repaint = false;
         let total_rows = row_offset + view_rows;
         let mut obstacles: Vec<GridRect> = Vec::new();
         let mut blocks: Vec<TextBlock> = Vec::new();
         let mut href_table: Vec<String> = Vec::new();
 
         for raw in payload.lines() {
+            if raw == "REPAINT" {
+                want_repaint = true;
+                continue;
+            }
             if let Some(rest) = raw.strip_prefix("IMG|") {
                 let mut p = rest.split('|');
                 let (Some(x0), Some(y0), Some(x1), Some(y1)) =
@@ -135,7 +140,6 @@ impl TextOverlay {
                     x1.parse::<usize>(),
                     y1.parse::<usize>(),
                 ) {
-                    // Use floor for r1/c1 so image boxes NEVER bleed into the caption/headline row below them!
                     let c0 = pm_to_grid(x0, cols);
                     let c1 = pm_to_grid(x1, cols).min(cols);
                     let r0 = row_offset + pm_to_grid(y0, view_rows);
@@ -307,8 +311,6 @@ impl TextOverlay {
             let resolved_fg = match blk.fg {
                 Some(c) => c,
                 None => {
-                    // Pick crisp auto color using known bg if present, otherwise neutral mid-gray
-                    // so compositor.overlay_text auto-contrasts against actual underlying cell bg!
                     if let Some((br, bg_g, bb)) = blk.bg {
                         let lum = (br as i32 * 3 + bg_g as i32 * 6 + bb as i32) / 10;
                         if blk.is_link_block {
@@ -406,6 +408,7 @@ impl TextOverlay {
                 }
             }
         }
+        want_repaint
     }
 }
 
@@ -555,45 +558,81 @@ fn mark_busy(busy: &mut [bool], cols: usize, row: usize, col: usize, len: usize)
     }
 }
 
-/// Restores native Servo pixel text rendering when user toggles to PIX mode ('t').
+/// Restores native Servo pixel text rendering & original CSS font sizes when switching to PIX mode ('t').
 pub fn build_restore_pixel_mode_js() -> String {
     r#"(() => {
         window.__tgb_txt_active = false;
-        const st = document.getElementById('__tgb_txt_style');
-        if (st) st.remove();
+        const st1 = document.getElementById('__tgb_txt_style');
+        if (st1) st1.remove();
+        const st2 = document.getElementById('__tgb_txt_metrics');
+        if (st2) st2.remove();
         if (document.body) void document.body.offsetHeight;
         return 'PIX_OK';
     })()"#
         .to_string()
 }
 
-/// Ultra-Fast Servo-Safe Element-Box DOM Extractor:
-/// - ZERO `document.createRange()` calls (avoids Servo's broken Range Y-offset & empty rects on flex/div/span!)
-/// - Uses ONLY `el.getBoundingClientRect()` (100% exact coordinates in Servo!)
-/// - Opaque-occlusion check via `document.elementFromPoint()` (prevents background tabs bleeding through overlays/dropdowns!)
-/// - NEVER removes/re-inserts `#__tgb_txt_style` on scroll or typing (ZERO reflows during scrolling!)
-/// - Viewport culling BEFORE `getComputedStyle` + hard 30ms JS execution budget (NEVER freezes on entekhab.ir!)
-pub fn build_extract_js(txt_mode: bool) -> String {
+/// Terminal-Metrics-Matched Element-Box DOM Extractor:
+/// - Syncs Servo's `font-size` and `line-height` to the terminal's actual `(cols, view_rows)` cell size
+///   via `#__tgb_txt_metrics` (injected ONCE per grid size, NEVER touches `html` so `rem` stays intact)
+///   so paragraphs and headlines fit tightly with ZERO wasted vertical blank voids!
+/// - Injects `#__tgb_txt_style` (transparent PIX text) ONCE and emits `REPAINT` so Servo immediately
+///   repaints a clean text-free pixel background (zero double PIX+TXT ghosting on article navigation!).
+/// - Vertically centers all single-line buttons/tabs/suggestions (`plainLen <= boxCols`) inside their box!
+pub fn build_extract_js(txt_mode: bool, cols: usize, view_rows: usize) -> String {
     let mode_flag = if txt_mode { "true" } else { "false" };
+    let t_cols = cols.max(10);
+    let t_rows = view_rows.max(4);
     format!(
         r#"(() => {{
   const txtMode = {mode_flag};
-  let st = document.getElementById('__tgb_txt_style');
+  let stHide = document.getElementById('__tgb_txt_style');
+  let stMet = document.getElementById('__tgb_txt_metrics');
   if (!txtMode) {{
     window.__tgb_txt_active = false;
-    if (st) st.remove();
+    if (stHide) stHide.remove();
+    if (stMet) stMet.remove();
     return '';
   }}
   window.__tgb_txt_active = true;
   if (!document.body) return '';
+
+  const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 390);
+  const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 640);
+  const tCols = {t_cols};
+  const tRows = {t_rows};
+  const cellW = vw / tCols;
+  const cellH = vh / tRows;
+
+  // Match Servo's text box metrics to actual terminal character grid so paragraphs & headings
+  // do NOT leave giant empty vertical voids!
+  const fontPx = Math.max(4.6, Math.min(20, cellW / 0.48)).toFixed(2);
+  const linePx = Math.max(5.6, Math.min(26, cellH * 1.08)).toFixed(2);
+  const gridKey = `${{tCols}}x${{tRows}}_${{Math.round(vw)}}x${{Math.round(vh)}}`;
+  let needsRepaint = false;
+
+  if (document.head && (!stMet || stMet.getAttribute('data-g') !== gridKey)) {{
+    if (!stMet) {{
+      stMet = document.createElement('style');
+      stMet.id = '__tgb_txt_metrics';
+      document.head.appendChild(stMet);
+    }}
+    stMet.setAttribute('data-g', gridKey);
+    stMet.textContent = `
+      body, p, div, span, a, li, td, th, h1, h2, h3, h4, h5, h6, article, section, blockquote, figcaption, dd, dt, pre, code, label, strong, b, em, small, time {{
+        font-size: ${{fontPx}}px !important;
+        line-height: ${{linePx}}px !important;
+      }}
+    `;
+    void document.body.offsetHeight;
+    needsRepaint = true;
+  }}
 
   const t0 = performance.now();
   const BUDGET_MS = 32;
   let timedOut = false;
   let visited = 0;
 
-  const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 390);
-  const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 640);
   const pmX = (v) => Math.max(0, Math.min(10000, Math.round((v / vw) * 10000)));
   const pmY = (v) => Math.max(0, Math.min(10000, Math.round((v / vh) * 10000)));
   const clean = (s) => String(s || '').replace(/[\r\n|\x1c\x1e\x1f]+/g, ' ');
@@ -628,8 +667,10 @@ pub fn build_extract_js(txt_mode: bool) -> String {
     if (BLOCK_TAGS.has(el.tagName)) return true;
     const d = cs.display || '';
     if (d !== 'inline' && d !== 'contents') return true;
-    // Standalone navbar/tab/dropdown links/spans whose parent has NO direct text siblings get their own box!
-    if ((el.tagName === 'A' || el.tagName === 'SPAN') && !hasDirectText(el.parentElement)) return true;
+    const par = el.parentElement;
+    // Keep sole-child inline <span> inside its parent <a>/<button>/<li> so it inherits the parent's full height for vertical centering!
+    if (el.tagName === 'SPAN' && par && par.childElementCount === 1 && !hasDirectText(par)) return false;
+    if ((el.tagName === 'A' || el.tagName === 'SPAN') && !hasDirectText(par)) return true;
     return false;
   }}
 
@@ -676,7 +717,6 @@ pub fn build_extract_js(txt_mode: bool) -> String {
     return {{ l, r: rr, t: r.top, b: r.bottom }};
   }}
 
-  // Check if element `el` at `(cx, cy)` is occluded by an opaque overlay/dropdown/modal from another DOM branch
   function isOccludedByOverlay(el, cx, cy) {{
     if (cx < 0 || cx >= vw || cy < 0 || cy >= vh) return true;
     const hit = document.elementFromPoint(cx, cy);
@@ -703,13 +743,13 @@ pub fn build_extract_js(txt_mode: bool) -> String {
   const MAX_BLOCKS = 350;
   let nextBlockId = 1;
 
-  function ensureBlock(id, ownerEl, box, align, dir, fg, bg, fontSize) {{
+  function ensureBlock(id, ownerEl, box, align, dir, fg, bg) {{
     let b = blocks.get(id);
     if (!b) {{
       if (blockCount >= MAX_BLOCKS) return null;
       blockCount++;
       b = {{
-        el: ownerEl, box, align, dir, fg, bg, fontSize,
+        el: ownerEl, box, align, dir, fg, bg,
         minL: Infinity, maxR: -Infinity, minT: Infinity, maxB: -Infinity,
         text: ''
       }};
@@ -732,8 +772,6 @@ pub fn build_extract_js(txt_mode: bool) -> String {
     const isRoot = (el === document.body || el === document.documentElement);
     const r = isRoot ? null : el.getBoundingClientRect();
 
-    // Fast off-screen subtree cull BEFORE getComputedStyle!
-    // Zero-height float wrappers (r.height < 2) are NEVER culled here so entekhab.ir stays intact.
     if (r && r.height >= 2 && r.width >= 2) {{
       if (r.bottom < -30 || r.top > vh + 30 || r.right < -30 || r.left > vw + 30) {{
         const pos = el.style && el.style.position;
@@ -785,8 +823,7 @@ pub fn build_extract_js(txt_mode: bool) -> String {
       }}
     }}
 
-    const fontSize = parseFloat(cs.fontSize || '13') || 13;
-    const elVisible = cs.visibility !== 'hidden' && fontSize >= 1;
+    const elVisible = cs.visibility !== 'hidden';
     let cachedFg = null;
     let cachedBg = null;
     let lastImgBottom = -Infinity;
@@ -822,7 +859,7 @@ pub fn build_extract_js(txt_mode: bool) -> String {
           b: Math.min(nextClip.b, curBlockBox.b)
         }} : nextClip;
 
-        const blk = ensureBlock(curBlockId, curBlockEl || el, boxClip, curAlign, curDir, cachedFg, cachedBg, fontSize);
+        const blk = ensureBlock(curBlockId, curBlockEl || el, boxClip, curAlign, curDir, cachedFg, cachedBg);
         if (!blk) break;
         if (l < blk.minL) blk.minL = l;
         if (rr > blk.maxR) blk.maxR = rr;
@@ -847,20 +884,28 @@ pub fn build_extract_js(txt_mode: bool) -> String {
   walk(document.body, {{ l: 0, t: 0, r: vw, b: vh }}, 0, document.body, null, 'L', 'L', '');
 
   for (const blk of blocks.values()) {{
-    if (!blk.text.trim() || !isFinite(blk.minL)) continue;
-    const h = blk.maxB - blk.minT;
+    const plain = blk.text.replace(/\x1e[^\x1f]*\x1f/g, '').replace(/[\x1e\x1c]/g, ' ').trim();
+    if (!plain || !isFinite(blk.minL)) continue;
     const hasBox = blk.box && (blk.box.r - blk.box.l) >= 4;
     const drawL = hasBox ? Math.max(blk.box.l, blk.minL) : blk.minL;
     const drawR = hasBox ? Math.min(blk.box.r, Math.max(blk.maxR, drawL + 4)) : blk.maxR;
     if (drawR - drawL < 4) continue;
 
+    // For sole-child inline spans inside a taller tab/button/row box, use the owner box's vertical span!
+    const boxT = (hasBox && blk.box.t <= blk.minT + 4) ? blk.box.t : blk.minT;
+    const boxB = (hasBox && blk.box.b >= blk.maxB - 4) ? blk.box.b : blk.maxB;
+    const boxH = boxB - boxT;
+    const boxCols = Math.max(1, Math.round((drawR - drawL) / cellW));
+    const fitsOneLine = !blk.text.includes('\x1c') && plain.length <= boxCols;
+
     const cx = (drawL + drawR) * 0.5;
-    const cy = (blk.minT + blk.maxB) * 0.5;
+    const cy = (fitsOneLine && boxH <= Math.max(cellH * 8, 76))
+      ? (boxT + boxB) * 0.5
+      : (blk.minT + blk.maxB) * 0.5;
     if (blk.el && isOccludedByOverlay(blk.el, cx, cy)) continue;
 
-    const isSingle = !blk.text.includes('\x1c') && h <= Math.max(blk.fontSize * 2.2, 34);
-    if (isSingle) {{
-      out.push(`BLK|${{pmX(drawL)}}|${{pmY(cy)}}|${{pmX(drawR)}}|${{pmY(blk.maxB)}}|S|${{blk.align}}|${{blk.dir}}|${{blk.fg}}|${{blk.bg}}|${{blk.text}}`);
+    if (fitsOneLine && boxH <= Math.max(cellH * 8, 76)) {{
+      out.push(`BLK|${{pmX(drawL)}}|${{pmY(cy)}}|${{pmX(drawR)}}|${{pmY(boxB)}}|S|${{blk.align}}|${{blk.dir}}|${{blk.fg}}|${{blk.bg}}|${{blk.text}}`);
     }} else {{
       out.push(`BLK|${{pmX(drawL)}}|${{pmY(blk.minT)}}|${{pmX(drawR)}}|${{pmY(blk.maxB)}}|M|${{blk.align}}|${{blk.dir}}|${{blk.fg}}|${{blk.bg}}|${{blk.text}}`);
     }}
@@ -898,12 +943,15 @@ pub fn build_extract_js(txt_mode: bool) -> String {
   }}
 
   // Inject transparent-text CSS ONCE (NEVER remove/re-insert during scrolling -> ZERO reflows!)
-  if (window.__tgb_txt_active && !st && document.head) {{
+  if (window.__tgb_txt_active && !stHide && document.head) {{
     const ns = document.createElement('style');
     ns.id = '__tgb_txt_style';
     ns.textContent = `*, *::before, *::after, ::placeholder {{ color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }}`;
     document.head.appendChild(ns);
+    void document.body.offsetHeight;
+    needsRepaint = true;
   }}
+  if (needsRepaint) out.unshift('REPAINT');
   return out.join('\n');
 }})()"#
     )

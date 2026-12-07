@@ -122,6 +122,8 @@ fn guess_mime_from_path(path: &Path) -> &'static str {
 fn request_text_sync(
     engine: &BrowserEngine,
     txt_mode: bool,
+    cols: usize,
+    view_rows: usize,
     epoch: u64,
     current_epoch: &Arc<AtomicU64>,
     pending_text: &Arc<Mutex<Option<(u64, String)>>>,
@@ -143,7 +145,7 @@ fn request_text_sync(
     text_in_flight.store(true, Ordering::SeqCst);
     *text_in_flight_since = Some(Instant::now());
 
-    let script = build_extract_js(txt_mode);
+    let script = build_extract_js(txt_mode, cols, view_rows);
     let slot = Arc::clone(pending_text);
     let flag = Arc::clone(text_ready);
     let inflight = Arc::clone(text_in_flight);
@@ -503,6 +505,10 @@ fn main() {
                 if let Some(cur_href) = item.strip_prefix("HREF|") {
                     if engine.sync_observed_url(cur_href) {
                         store.record_history(cur_href);
+                        if ui_mode == UiMode::Input {
+                            ui_mode = UiMode::Nav;
+                            input_focused.store(false, Ordering::SeqCst);
+                        }
                         layout_epoch.fetch_add(1, Ordering::SeqCst);
                         need_bridge_apply = true;
                         need_text_sync = overlay.enabled;
@@ -1801,6 +1807,8 @@ fn main() {
                                 request_text_sync(
                                     &engine,
                                     true,
+                                    cols,
+                                    view_rows,
                                     ep,
                                     &layout_epoch,
                                     &pending_text,
@@ -1914,6 +1922,8 @@ fn main() {
                     request_text_sync(
                         &engine,
                         overlay.enabled,
+                        cols,
+                        view_rows,
                         ep,
                         &layout_epoch,
                         &pending_text,
@@ -2011,6 +2021,8 @@ fn main() {
                 request_text_sync(
                     &engine,
                     overlay.enabled,
+                    cols,
+                    view_rows,
                     ep,
                     &layout_epoch,
                     &pending_text,
@@ -2027,7 +2039,13 @@ fn main() {
                 if let Ok(mut guard) = pending_text.lock() {
                     if let Some((ep, payload)) = guard.take() {
                         if ep == layout_epoch.load(Ordering::SeqCst) {
-                            overlay.load_from_wire(&payload, cols, view_rows, bar_rows);
+                            let want_repaint = overlay.load_from_wire(&payload, cols, view_rows, bar_rows);
+                            if want_repaint {
+                                last_frame_hash = 0;
+                                force_next_draw = true;
+                                frame_ready.store(true, Ordering::SeqCst);
+                                delayed_repaint_at = Some(Instant::now() + Duration::from_millis(140));
+                            }
                             if !last_rgba.is_empty() {
                                 comp.restore_base_cells();
                                 if overlay.enabled
@@ -2087,7 +2105,7 @@ fn main() {
             let cur_url = &engine.active_tab().url;
             let tab_tag = format!("T{}/{}", engine.active + 1, engine.len());
             let wasm_tag = if wasm_srv.is_running() { "WASM" } else { "OFF" };
-            let mode_tag = if overlay.enabled { "V58-TXT" } else { "V58-PIX" };
+            let mode_tag = if overlay.enabled { "V59-TXT" } else { "V59-PIX" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
             let z = engine.active_tab().zoom;
             let z_tag = if z != 100 { format!("|{}%", z) } else { String::new() };

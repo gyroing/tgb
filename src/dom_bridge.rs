@@ -77,6 +77,8 @@ pub fn install_page_bridge(webview: &WebView, mobile_ua: bool, txt_mode: bool) {
             if (!{txt_flag}) {{
                 const ts = document.getElementById('__tgb_txt_style');
                 if (ts) ts.remove();
+                const tm = document.getElementById('__tgb_txt_metrics');
+                if (tm) tm.remove();
             }}
 
             for (const v of document.querySelectorAll('video')) {{
