@@ -20,6 +20,34 @@ impl Default for Cell {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WidgetKind {
+    Button,
+    ComboBox,
+    Input,
+    Checkbox,
+    Radio,
+    Switch,
+    Tab,
+    Hr,
+    Blockquote,
+}
+
+#[derive(Clone, Debug)]
+pub struct TuiWidget {
+    pub kind: WidgetKind,
+    pub c0: usize,
+    pub r0: usize,
+    pub c1: usize,
+    pub r1: usize,
+    pub active: bool,
+    pub base_rtl: bool,
+    pub fg: (u8, u8, u8),
+    pub bg: Option<(u8, u8, u8)>,
+    pub border_fg: (u8, u8, u8),
+    pub label: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct TextSpan {
     pub col: usize,
@@ -221,6 +249,192 @@ impl HybridCompositor {
     pub fn restore_base_cells(&mut self) {
         if self.base_cells.len() == self.back.len() {
             self.back.copy_from_slice(&self.base_cells);
+        }
+    }
+
+    pub fn overlay_widgets(&mut self, widgets: &[TuiWidget]) {
+        for w in widgets {
+            if w.r0 >= self.rows || w.c0 >= self.cols || w.c1 <= w.c0 || w.r1 <= w.r0 {
+                continue;
+            }
+            let c0 = w.c0;
+            let c1 = w.c1.min(self.cols);
+            let r0 = w.r0;
+            let r1 = w.r1.min(self.rows);
+            let bw = c1 - c0;
+            let bh = r1 - r0;
+            let mid_r = r0 + bh / 2;
+
+            let sample_bg = w.bg.unwrap_or_else(|| self.back[mid_r * self.cols + c0].bg);
+            let lum_bg = (sample_bg.0 as i32 * 3 + sample_bg.1 as i32 * 6 + sample_bg.2 as i32) / 10;
+            let mut bfg = w.border_fg;
+            let lum_b = (bfg.0 as i32 * 3 + bfg.1 as i32 * 6 + bfg.2 as i32) / 10;
+            if (lum_b - lum_bg).abs() < 55 {
+                bfg = if lum_bg < 128 { (130, 150, 175) } else { (75, 90, 110) };
+            }
+            let mut tfg = w.fg;
+            let lum_t = (tfg.0 as i32 * 3 + tfg.1 as i32 * 6 + tfg.2 as i32) / 10;
+            if (lum_t - lum_bg).abs() < 80 {
+                tfg = if lum_bg < 128 { (245, 247, 252) } else { (18, 20, 26) };
+            }
+
+            let put_cell = |back: &mut [Cell], cols: usize, row: usize, col: usize, ch: char, fg: (u8, u8, u8), bg_opt: Option<(u8, u8, u8)>, rtl_guard: bool| {
+                if row < back.len() / cols && col < cols {
+                    let idx = row * cols + col;
+                    let bg = bg_opt.unwrap_or(back[idx].bg);
+                    let mut final_fg = fg;
+                    if rtl_guard {
+                        final_fg.2 = (final_fg.2 & !1) | ((col & 1) as u8);
+                    }
+                    back[idx] = Cell { ch, fg: final_fg, bg, rtl_guard };
+                }
+            };
+
+            let draw_text_in = |back: &mut [Cell], cols: usize, row: usize, sc0: usize, sc1: usize, txt: &str, fg: (u8, u8, u8), bg_opt: Option<(u8, u8, u8)>, center: bool, rtl: bool| {
+                let sw = sc1.saturating_sub(sc0);
+                if sw == 0 || txt.is_empty() {
+                    return;
+                }
+                let chars: Vec<char> = txt.chars().take(sw).collect();
+                let len = chars.len();
+                let start = if center && len < sw {
+                    sc0 + (sw - len) / 2
+                } else if rtl && len < sw {
+                    sc0 + (sw - len)
+                } else {
+                    sc0
+                };
+                let has_rtl = chars.iter().copied().any(crate::bidi::is_rtl_char);
+                for (i, ch) in chars.into_iter().enumerate() {
+                    put_cell(back, cols, row, start + i, ch, fg, bg_opt, has_rtl);
+                }
+            };
+
+            match w.kind {
+                WidgetKind::Hr => {
+                    for c in c0..c1 {
+                        put_cell(&mut self.back, self.cols, mid_r, c, '─', bfg, None, false);
+                    }
+                }
+                WidgetKind::Blockquote => {
+                    let bar_c = if w.base_rtl { c1.saturating_sub(1) } else { c0 };
+                    for r in r0..r1 {
+                        put_cell(&mut self.back, self.cols, r, bar_c, '┃', bfg, None, false);
+                    }
+                }
+                WidgetKind::Checkbox => {
+                    let (glyph, col_fg) = if w.active {
+                        ("[✓]", (70, 215, 115))
+                    } else {
+                        ("[ ]", bfg)
+                    };
+                    draw_text_in(&mut self.back, self.cols, mid_r, c0, (c0 + 3).min(self.cols), glyph, col_fg, w.bg, false, false);
+                }
+                WidgetKind::Radio => {
+                    let (glyph, col_fg) = if w.active {
+                        ("(●)", (60, 200, 245))
+                    } else {
+                        ("( )", bfg)
+                    };
+                    draw_text_in(&mut self.back, self.cols, mid_r, c0, (c0 + 3).min(self.cols), glyph, col_fg, w.bg, false, false);
+                }
+                WidgetKind::Switch => {
+                    let (glyph, col_fg) = if w.active {
+                        ("[●━━]", (70, 215, 115))
+                    } else {
+                        ("[━━○]", bfg)
+                    };
+                    draw_text_in(&mut self.back, self.cols, mid_r, c0, (c0 + 5).min(self.cols), glyph, col_fg, w.bg, false, false);
+                }
+                WidgetKind::Tab => {
+                    let tab_fg = if w.active {
+                        if lum_bg < 128 { (110, 215, 255) } else { (190, 40, 40) }
+                    } else {
+                        tfg
+                    };
+                    draw_text_in(&mut self.back, self.cols, mid_r, c0, c1, &w.label, tab_fg, w.bg, true, w.base_rtl);
+                    if w.active && bh >= 2 {
+                        let ur = r1.saturating_sub(1);
+                        if ur != mid_r {
+                            for c in c0..c1 {
+                                put_cell(&mut self.back, self.cols, ur, c, '━', tab_fg, w.bg, false);
+                            }
+                        }
+                    }
+                }
+                WidgetKind::Button | WidgetKind::ComboBox | WidgetKind::Input => {
+                    let frame_fg = if w.active && w.kind == WidgetKind::Input {
+                        (0, 215, 240)
+                    } else {
+                        bfg
+                    };
+                    if bh >= 3 && bw >= 4 {
+                        // Full crisp Unicode rectangle!
+                        let fill_bg = Some(sample_bg);
+                        for r in r0..r1 {
+                            for c in c0..c1 {
+                                let ch = if r == r0 && c == c0 {
+                                    '┌'
+                                } else if r == r0 && c + 1 == c1 {
+                                    '┐'
+                                } else if r + 1 == r1 && c == c0 {
+                                    '└'
+                                } else if r + 1 == r1 && c + 1 == c1 {
+                                    '┘'
+                                } else if r == r0 || r + 1 == r1 {
+                                    '─'
+                                } else if c == c0 || c + 1 == c1 {
+                                    '│'
+                                } else {
+                                    ' '
+                                };
+                                let fg_use = if ch == ' ' { tfg } else { frame_fg };
+                                put_cell(&mut self.back, self.cols, r, c, ch, fg_use, fill_bg, false);
+                            }
+                        }
+                        let mut ic0 = c0 + 1;
+                        let mut ic1 = c1.saturating_sub(1);
+                        if w.kind == WidgetKind::ComboBox && ic1 > ic0 + 2 {
+                            if w.base_rtl {
+                                put_cell(&mut self.back, self.cols, mid_r, ic0 + 1, '▾', frame_fg, fill_bg, false);
+                                ic0 += 3;
+                            } else {
+                                put_cell(&mut self.back, self.cols, mid_r, ic1 - 2, '▾', frame_fg, fill_bg, false);
+                                ic1 = ic1.saturating_sub(3);
+                            }
+                        } else if ic1 > ic0 + 2 {
+                            ic0 += 1;
+                            ic1 -= 1;
+                        }
+                        let center = w.kind == WidgetKind::Button;
+                        draw_text_in(&mut self.back, self.cols, mid_r, ic0, ic1, &w.label, tfg, fill_bg, center, w.base_rtl);
+                    } else if bw >= 4 {
+                        // Compact 1-2 row widget: crisp `[ Label ]` or `[ Label ▾ ]` or `│ input │`
+                        let fill_bg = Some(sample_bg);
+                        let (lch, rch) = if w.kind == WidgetKind::Input { ('│', '│') } else { ('[', ']') };
+                        for c in c0..c1 {
+                            let ch = if c == c0 { lch } else if c + 1 == c1 { rch } else { ' ' };
+                            let fg_use = if ch == ' ' { tfg } else { frame_fg };
+                            put_cell(&mut self.back, self.cols, mid_r, c, ch, fg_use, fill_bg, false);
+                        }
+                        let mut ic0 = c0 + 1;
+                        let mut ic1 = c1.saturating_sub(1);
+                        if w.kind == WidgetKind::ComboBox && ic1 > ic0 + 2 {
+                            if w.base_rtl {
+                                put_cell(&mut self.back, self.cols, mid_r, ic0, '▾', frame_fg, fill_bg, false);
+                                ic0 += 2;
+                            } else {
+                                put_cell(&mut self.back, self.cols, mid_r, ic1 - 1, '▾', frame_fg, fill_bg, false);
+                                ic1 = ic1.saturating_sub(2);
+                            }
+                        }
+                        let center = w.kind == WidgetKind::Button;
+                        draw_text_in(&mut self.back, self.cols, mid_r, ic0, ic1, &w.label, tfg, fill_bg, center, w.base_rtl);
+                    } else {
+                        draw_text_in(&mut self.back, self.cols, mid_r, c0, c1, &w.label, tfg, Some(sample_bg), true, w.base_rtl);
+                    }
+                }
+            }
         }
     }
 

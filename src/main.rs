@@ -122,6 +122,7 @@ fn guess_mime_from_path(path: &Path) -> &'static str {
 fn request_text_sync(
     engine: &BrowserEngine,
     txt_mode: bool,
+    tui_widgets: bool,
     cols: usize,
     view_rows: usize,
     epoch: u64,
@@ -145,7 +146,7 @@ fn request_text_sync(
     text_in_flight.store(true, Ordering::SeqCst);
     *text_in_flight_since = Some(Instant::now());
 
-    let script = build_extract_js(txt_mode, cols, view_rows);
+    let script = build_extract_js(txt_mode, tui_widgets, cols, view_rows);
     let slot = Arc::clone(pending_text);
     let flag = Arc::clone(text_ready);
     let inflight = Arc::clone(text_in_flight);
@@ -313,6 +314,7 @@ fn main() {
                 last_frame_hash = 0;
                 force_next_draw = true;
                 overlay.spans.clear();
+                overlay.widgets.clear();
                 overlay.links.clear();
                 need_redraw_cached = false;
                 text_in_flight.store(false, Ordering::SeqCst);
@@ -350,6 +352,7 @@ fn main() {
                 last_frame_hash = 0;
                 force_next_draw = true;
                 overlay.spans.clear();
+                overlay.widgets.clear();
                 overlay.links.clear();
                 comp.invalidate_full_clear();
                 engine.rebuild_surface_for_size(&servo, view_size, saved_scroll_y.load(Ordering::SeqCst));
@@ -404,6 +407,7 @@ fn main() {
                         layout_epoch.fetch_add(1, Ordering::SeqCst);
                         last_rgba.clear();
                         overlay.spans.clear();
+                        overlay.widgets.clear();
                         overlay.links.clear();
                         comp.invalidate_full_clear();
                         need_bridge_apply = true;
@@ -458,6 +462,7 @@ fn main() {
                 layout_epoch.fetch_add(1, Ordering::SeqCst);
                 last_rgba.clear();
                 overlay.spans.clear();
+                overlay.widgets.clear();
                 overlay.links.clear();
                 comp.invalidate_full_clear();
                 need_bridge_apply = true;
@@ -599,6 +604,7 @@ fn main() {
                     layout_epoch.fetch_add(1, Ordering::SeqCst);
                     last_rgba.clear();
                     overlay.spans.clear();
+                    overlay.widgets.clear();
                     overlay.links.clear();
                     comp.invalidate_full_clear();
                     need_bridge_apply = true;
@@ -613,6 +619,7 @@ fn main() {
                         layout_epoch.fetch_add(1, Ordering::SeqCst);
                         last_rgba.clear();
                         overlay.spans.clear();
+                        overlay.widgets.clear();
                         overlay.links.clear();
                         comp.invalidate_full_clear();
                         need_text_sync = overlay.enabled;
@@ -632,6 +639,7 @@ fn main() {
                     layout_epoch.fetch_add(1, Ordering::SeqCst);
                     last_rgba.clear();
                     overlay.spans.clear();
+                    overlay.widgets.clear();
                     overlay.links.clear();
                     comp.invalidate_full_clear();
                     need_text_sync = overlay.enabled;
@@ -644,6 +652,7 @@ fn main() {
                     layout_epoch.fetch_add(1, Ordering::SeqCst);
                     last_rgba.clear();
                     overlay.spans.clear();
+                    overlay.widgets.clear();
                     overlay.links.clear();
                     comp.invalidate_full_clear();
                     need_text_sync = overlay.enabled;
@@ -656,6 +665,7 @@ fn main() {
                     layout_epoch.fetch_add(1, Ordering::SeqCst);
                     last_rgba.clear();
                     overlay.spans.clear();
+                    overlay.widgets.clear();
                     overlay.links.clear();
                     comp.invalidate_full_clear();
                     need_text_sync = overlay.enabled;
@@ -668,6 +678,7 @@ fn main() {
                     layout_epoch.fetch_add(1, Ordering::SeqCst);
                     last_rgba.clear();
                     overlay.spans.clear();
+                    overlay.widgets.clear();
                     overlay.links.clear();
                     comp.invalidate_full_clear();
                     need_text_sync = overlay.enabled;
@@ -679,6 +690,7 @@ fn main() {
                     layout_epoch.fetch_add(1, Ordering::SeqCst);
                     last_rgba.clear();
                     overlay.spans.clear();
+                    overlay.widgets.clear();
                     overlay.links.clear();
                     comp.invalidate_full_clear();
                     need_bridge_apply = true;
@@ -734,6 +746,7 @@ fn main() {
                     layout_epoch.fetch_add(1, Ordering::SeqCst);
                     last_rgba.clear();
                     overlay.spans.clear();
+                    overlay.widgets.clear();
                     overlay.links.clear();
                     comp.invalidate_full_clear();
                     need_bridge_apply = true;
@@ -791,6 +804,7 @@ fn main() {
                     layout_epoch.fetch_add(1, Ordering::SeqCst);
                     last_rgba.clear();
                     overlay.spans.clear();
+                    overlay.widgets.clear();
                     overlay.links.clear();
                     comp.invalidate_full_clear();
                     need_bridge_apply = true;
@@ -804,6 +818,7 @@ fn main() {
                     layout_epoch.fetch_add(1, Ordering::SeqCst);
                     last_rgba.clear();
                     overlay.spans.clear();
+                    overlay.widgets.clear();
                     overlay.links.clear();
                     comp.invalidate_full_clear();
                     need_bridge_apply = true;
@@ -817,6 +832,7 @@ fn main() {
                     layout_epoch.fetch_add(1, Ordering::SeqCst);
                     last_rgba.clear();
                     overlay.spans.clear();
+                    overlay.widgets.clear();
                     overlay.links.clear();
                     comp.invalidate_full_clear();
                     need_bridge_apply = true;
@@ -841,6 +857,7 @@ fn main() {
                     layout_epoch.fetch_add(1, Ordering::SeqCst);
                     last_rgba.clear();
                     overlay.spans.clear();
+                    overlay.widgets.clear();
                     overlay.links.clear();
                     comp.invalidate_full_clear();
                     last_frame_hash = 0;
@@ -862,6 +879,7 @@ fn main() {
                     layout_epoch.fetch_add(1, Ordering::SeqCst);
                     last_rgba.clear();
                     overlay.spans.clear();
+                    overlay.widgets.clear();
                     overlay.links.clear();
                     comp.invalidate_full_clear();
                     last_frame_hash = 0;
@@ -879,6 +897,7 @@ fn main() {
                     layout_epoch.fetch_add(1, Ordering::SeqCst);
                     last_rgba.clear();
                     overlay.spans.clear();
+                    overlay.widgets.clear();
                     overlay.links.clear();
                     comp.invalidate_full_clear();
                     last_frame_hash = 0;
@@ -898,9 +917,10 @@ fn main() {
                     mobile_ua = !mobile_ua;
                     view_size = viewport_for_term(cols, view_rows, mobile_ua, engine.active_tab().zoom);
                     layout_epoch.fetch_add(1, Ordering::SeqCst);
-                    install_page_bridge(&engine.active_tab().webview, mobile_ua, overlay.enabled);
+                    install_page_bridge(&engine.active_tab().webview, mobile_ua, overlay.enabled, overlay.tui_widgets, cols, view_rows);
                     last_rgba.clear();
                     overlay.spans.clear();
+                    overlay.widgets.clear();
                     overlay.links.clear();
                     comp.invalidate_full_clear();
                     last_frame_hash = 0;
@@ -1226,6 +1246,7 @@ fn main() {
                     _ => {
                         engine.active_tab().webview.evaluate_javascript(smart_scroll_edge_js(false), |_| {});
                         overlay.spans.clear();
+                        overlay.widgets.clear();
                         overlay.links.clear();
                         need_text_sync = overlay.enabled;
                         scroll_sync_at = Some(Instant::now() + Duration::from_millis(65));
@@ -1248,6 +1269,7 @@ fn main() {
                     _ => {
                         engine.active_tab().webview.evaluate_javascript(smart_scroll_edge_js(true), |_| {});
                         overlay.spans.clear();
+                        overlay.widgets.clear();
                         overlay.links.clear();
                         need_text_sync = overlay.enabled;
                         scroll_sync_at = Some(Instant::now() + Duration::from_millis(65));
@@ -1542,6 +1564,7 @@ fn main() {
                             layout_epoch.fetch_add(1, Ordering::SeqCst);
                             last_rgba.clear();
                             overlay.spans.clear();
+                            overlay.widgets.clear();
                             overlay.links.clear();
                             comp.invalidate_full_clear();
                             need_bridge_apply = true;
@@ -1567,6 +1590,7 @@ fn main() {
                             layout_epoch.fetch_add(1, Ordering::SeqCst);
                             last_rgba.clear();
                             overlay.spans.clear();
+                            overlay.widgets.clear();
                             overlay.links.clear();
                             comp.invalidate_full_clear();
                             need_bridge_apply = true;
@@ -1584,6 +1608,7 @@ fn main() {
                             layout_epoch.fetch_add(1, Ordering::SeqCst);
                             last_rgba.clear();
                             overlay.spans.clear();
+                            overlay.widgets.clear();
                             overlay.links.clear();
                             comp.invalidate_full_clear();
                             need_bridge_apply = true;
@@ -1807,6 +1832,7 @@ fn main() {
                                 request_text_sync(
                                     &engine,
                                     true,
+                                    overlay.tui_widgets,
                                     cols,
                                     view_rows,
                                     ep,
@@ -1824,6 +1850,35 @@ fn main() {
                             last_render_flush = Instant::now() - Duration::from_secs(1);
                             frame_ready.store(true, Ordering::SeqCst);
                             bar_dirty = true;
+                        }
+                        'w' => {
+                            if overlay.enabled {
+                                let on = overlay.toggle_widgets();
+                                layout_epoch.fetch_add(1, Ordering::SeqCst);
+                                text_in_flight.store(false, Ordering::SeqCst);
+                                last_frame_hash = 0;
+                                force_next_draw = true;
+                                comp.invalidate_full_clear();
+                                let ep = layout_epoch.load(Ordering::SeqCst);
+                                request_text_sync(
+                                    &engine,
+                                    true,
+                                    on,
+                                    cols,
+                                    view_rows,
+                                    ep,
+                                    &layout_epoch,
+                                    &pending_text,
+                                    &text_ready,
+                                    &text_in_flight,
+                                    &mut text_in_flight_since,
+                                    &frame_ready,
+                                );
+                                last_sync = Instant::now();
+                                delayed_repaint_at = Some(Instant::now() + Duration::from_millis(140));
+                                toast_msg = if on { "TUI WIDGETS ON".to_string() } else { "TUI WIDGETS OFF".to_string() };
+                                bar_dirty = true;
+                            }
                         }
                         'p' | 'P' => {
                             let v_slot = Arc::clone(&pending_video_url);
@@ -1922,6 +1977,7 @@ fn main() {
                     request_text_sync(
                         &engine,
                         overlay.enabled,
+                        overlay.tui_widgets,
                         cols,
                         view_rows,
                         ep,
@@ -1975,7 +2031,7 @@ fn main() {
                 last_render_flush = Instant::now();
 
                 if need_bridge_apply {
-                    install_page_bridge(&engine.active_tab().webview, mobile_ua, overlay.enabled);
+                    install_page_bridge(&engine.active_tab().webview, mobile_ua, overlay.enabled, overlay.tui_widgets, cols, view_rows);
                     need_bridge_apply = false;
                 }
 
@@ -1993,6 +2049,7 @@ fn main() {
                             && ui_mode != UiMode::MediaPreview
                             && ui_mode != UiMode::ImageAlbum
                         {
+                            if overlay.tui_widgets { comp.overlay_widgets(&overlay.widgets); }
                             comp.overlay_text(&overlay.spans);
                         }
                         frame_count += 1;
@@ -2011,7 +2068,8 @@ fn main() {
                     && ui_mode != UiMode::MediaPreview
                     && ui_mode != UiMode::ImageAlbum
                 {
-                    comp.overlay_text(&overlay.spans);
+                    if overlay.tui_widgets { comp.overlay_widgets(&overlay.widgets); }
+                            comp.overlay_text(&overlay.spans);
                 }
                 should_flush = true;
             }
@@ -2021,6 +2079,7 @@ fn main() {
                 request_text_sync(
                     &engine,
                     overlay.enabled,
+                    overlay.tui_widgets,
                     cols,
                     view_rows,
                     ep,
@@ -2052,7 +2111,8 @@ fn main() {
                                     && ui_mode != UiMode::MediaPreview
                                     && ui_mode != UiMode::ImageAlbum
                                 {
-                                    comp.overlay_text(&overlay.spans);
+                                    if overlay.tui_widgets { comp.overlay_widgets(&overlay.widgets); }
+                            comp.overlay_text(&overlay.spans);
                                 }
                                 should_flush = true;
                             }
@@ -2105,7 +2165,7 @@ fn main() {
             let cur_url = &engine.active_tab().url;
             let tab_tag = format!("T{}/{}", engine.active + 1, engine.len());
             let wasm_tag = if wasm_srv.is_running() { "WASM" } else { "OFF" };
-            let mode_tag = if overlay.enabled { "V59-TXT" } else { "V59-PIX" };
+            let mode_tag = if overlay.enabled { if overlay.tui_widgets { "V60-TUI" } else { "V60-TXT" } } else { "V60-PIX" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
             let z = engine.active_tab().zoom;
             let z_tag = if z != 100 { format!("|{}%", z) } else { String::new() };

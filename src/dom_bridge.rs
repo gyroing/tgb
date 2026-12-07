@@ -18,8 +18,11 @@ pub fn js_escape(s: &str) -> String {
 /// - ZERO color/background modifications (preserves 100% original site colors)
 /// - Blocks unsolicited popup tabs (`window.open` no longer spawns spurious tabs!)
 /// - Mobile-ready viewport meta + responsive media max-width + strong cosmetic AdBlocker
-pub fn install_page_bridge(webview: &WebView, mobile_ua: bool, txt_mode: bool) {
+pub fn install_page_bridge(webview: &WebView, mobile_ua: bool, txt_mode: bool, tui_widgets: bool, cols: usize, view_rows: usize) {
     let txt_flag = if txt_mode { "true" } else { "false" };
+    let tui_flag = if tui_widgets { "true" } else { "false" };
+    let t_cols = cols.max(10);
+    let t_rows = view_rows.max(4);
     let ua_str = if mobile_ua {
         "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     } else {
@@ -72,13 +75,120 @@ pub fn install_page_bridge(webview: &WebView, mobile_ua: bool, txt_mode: bool) {
                 }}
             }} catch (_) {{}}
 
-            // Sync text-overlay mode flag; NEVER blind PIX mode!
+            // Sync text-overlay mode flag IMMEDIATELY on page load so Servo NEVER flashes pixel text first!
             window.__tgb_txt_active = {txt_flag};
-            if (!{txt_flag}) {{
-                const ts = document.getElementById('__tgb_txt_style');
-                if (ts) ts.remove();
-                const tm = document.getElementById('__tgb_txt_metrics');
-                if (tm) tm.remove();
+            window.__tgb_tui_active = {tui_flag};
+            function applyTxtStylesNow() {{
+                const root = document.head || document.documentElement;
+                if (!root) return;
+                if (!window.__tgb_txt_active) {{
+                    for (const id of ['__tgb_txt_style', '__tgb_txt_metrics', '__tgb_tui_style']) {{
+                        const s = document.getElementById(id);
+                        if (s) s.remove();
+                    }}
+                    return;
+                }}
+                const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 390);
+                const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 640);
+                const fontPx = Math.max(4.6, Math.min(20, (vw / {t_cols}) / 0.48)).toFixed(2);
+                const linePx = Math.max(5.6, Math.min(26, (vh / {t_rows}) * 1.08)).toFixed(2);
+                const gridKey = `{t_cols}x{t_rows}_${{Math.round(vw)}}x${{Math.round(vh)}}`;
+                let tm = document.getElementById('__tgb_txt_metrics');
+                if (!tm) {{
+                    tm = document.createElement('style');
+                    tm.id = '__tgb_txt_metrics';
+                    root.appendChild(tm);
+                }}
+                if (tm.getAttribute('data-g') !== gridKey) {{
+                    tm.setAttribute('data-g', gridKey);
+                    tm.textContent = `
+                      html:not(#_a):not(#_b):not(#_c) body,
+                      html:not(#_a):not(#_b):not(#_c) p,
+                      html:not(#_a):not(#_b):not(#_c) div,
+                      html:not(#_a):not(#_b):not(#_c) span,
+                      html:not(#_a):not(#_b):not(#_c) a,
+                      html:not(#_a):not(#_b):not(#_c) li,
+                      html:not(#_a):not(#_b):not(#_c) td,
+                      html:not(#_a):not(#_b):not(#_c) th,
+                      html:not(#_a):not(#_b):not(#_c) h1,
+                      html:not(#_a):not(#_b):not(#_c) h2,
+                      html:not(#_a):not(#_b):not(#_c) h3,
+                      html:not(#_a):not(#_b):not(#_c) h4,
+                      html:not(#_a):not(#_b):not(#_c) h5,
+                      html:not(#_a):not(#_b):not(#_c) h6,
+                      html:not(#_a):not(#_b):not(#_c) article,
+                      html:not(#_a):not(#_b):not(#_c) section,
+                      html:not(#_a):not(#_b):not(#_c) blockquote,
+                      html:not(#_a):not(#_b):not(#_c) figcaption,
+                      html:not(#_a):not(#_b):not(#_c) dd,
+                      html:not(#_a):not(#_b):not(#_c) dt,
+                      html:not(#_a):not(#_b):not(#_c) pre,
+                      html:not(#_a):not(#_b):not(#_c) code,
+                      html:not(#_a):not(#_b):not(#_c) label,
+                      html:not(#_a):not(#_b):not(#_c) strong,
+                      html:not(#_a):not(#_b):not(#_c) b,
+                      html:not(#_a):not(#_b):not(#_c) em,
+                      html:not(#_a):not(#_b):not(#_c) small,
+                      html:not(#_a):not(#_b):not(#_c) time {{
+                        font-size: ${{fontPx}}px !important;
+                        line-height: ${{linePx}}px !important;
+                      }}
+                    `;
+                }}
+                let ts = document.getElementById('__tgb_txt_style');
+                if (!ts) {{
+                    ts = document.createElement('style');
+                    ts.id = '__tgb_txt_style';
+                    ts.textContent = `
+                      html:not(#_a):not(#_b):not(#_c) *,
+                      html:not(#_a):not(#_b):not(#_c) *::before,
+                      html:not(#_a):not(#_b):not(#_c) *::after,
+                      html:not(#_a):not(#_b):not(#_c) ::placeholder {{
+                        color: transparent !important;
+                        -webkit-text-fill-color: transparent !important;
+                        -webkit-text-stroke-color: transparent !important;
+                        text-shadow: none !important;
+                        text-decoration: none !important;
+                        text-decoration-color: transparent !important;
+                        caret-color: transparent !important;
+                      }}
+                      html:not(#_a):not(#_b):not(#_c) ul,
+                      html:not(#_a):not(#_b):not(#_c) ol,
+                      html:not(#_a):not(#_b):not(#_c) li {{
+                        list-style-type: none !important;
+                        list-style-image: none !important;
+                      }}
+                    `;
+                    root.appendChild(ts);
+                }}
+                let tw = document.getElementById('__tgb_tui_style');
+                if (window.__tgb_tui_active) {{
+                    if (!tw) {{
+                        tw = document.createElement('style');
+                        tw.id = '__tgb_tui_style';
+                        tw.textContent = `
+                          html:not(#_a):not(#_b):not(#_c) [data-tgb-w="1"] {{
+                            border-color: transparent !important;
+                            box-shadow: none !important;
+                            outline: none !important;
+                            background-image: none !important;
+                          }}
+                          html:not(#_a):not(#_b):not(#_c) hr,
+                          html:not(#_a):not(#_b):not(#_c) [role="separator"] {{
+                            border-color: transparent !important;
+                            background: transparent !important;
+                          }}
+                        `;
+                        root.appendChild(tw);
+                    }}
+                }} else if (tw) {{
+                    tw.remove();
+                }}
+            }}
+            applyTxtStylesNow();
+            if (!window.__tgb_dcl_hook) {{
+                window.__tgb_dcl_hook = true;
+                document.addEventListener('DOMContentLoaded', applyTxtStylesNow);
             }}
 
             for (const v of document.querySelectorAll('video')) {{

@@ -1,6 +1,6 @@
 [package]
 name = "tgb"
-version = "5.9.0"
+version = "6.0.0"
 edition = "2021"
 
 [features]
