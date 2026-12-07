@@ -699,14 +699,30 @@ fn mark_busy(busy: &mut [bool], cols: usize, row: usize, col: usize, len: usize)
     }
 }
 
-/// Restores native Servo pixel text rendering, original CSS font sizes & widget borders when switching to PIX mode ('t').
+/// Restores native Servo pixel text rendering, original CSS font sizes & widget borders
+/// across main document, Shadow DOMs, and same-origin iframes when switching to PIX mode ('t').
 pub fn build_restore_pixel_mode_js() -> String {
     r#"(() => {
         window.__tgb_txt_active = false;
         window.__tgb_tui_active = false;
-        for (const id of ['__tgb_txt_style', '__tgb_txt_metrics', '__tgb_tui_style']) {
-            const s = document.getElementById(id);
-            if (s) s.remove();
+        function cleanRoot(root) {
+            if (!root) return;
+            for (const id of ['__tgb_txt_style', '__tgb_txt_metrics', '__tgb_tui_style']) {
+                try {
+                    const s = root.getElementById ? root.getElementById(id) : root.querySelector('#' + id);
+                    if (s) s.remove();
+                } catch (_) {}
+            }
+            try {
+                for (const el of root.querySelectorAll('[data-tgb-w]')) {
+                    el.removeAttribute('data-tgb-w');
+                }
+            } catch (_) {}
+        }
+        cleanRoot(document);
+        if (window.__tgb_extra_roots) {
+            for (const r of window.__tgb_extra_roots) cleanRoot(r);
+            window.__tgb_extra_roots = [];
         }
         if (window.__tgb_imp_els) {
             for (const el of window.__tgb_imp_els) {
@@ -719,21 +735,18 @@ pub fn build_restore_pixel_mode_js() -> String {
             }
             window.__tgb_imp_els = [];
         }
-        for (const el of document.querySelectorAll('[data-tgb-w]')) {
-            el.removeAttribute('data-tgb-w');
-        }
         if (document.body) void document.body.offsetHeight;
         return 'PIX_OK';
     })()"#
         .to_string()
 }
 
-/// Terminal-Metrics + Zero-Ghosting + HTML/React/Vue ASCII/Box-Drawing TUI Extractor:
-/// - Uses specificity `(3,0,1)` (`html:not(#_a):not(#_b):not(#_c)`) + `-webkit-text-fill-color` +
-///   `text-decoration: none` + inline `!important` color override so ZERO pixel text ever leaks in headers/links!
-/// - Converts visual HTML/React/Vue controls (buttons, comboboxes/selects, text inputs, checkboxes,
-///   radios, switches, tabs, `<hr>`, `<blockquote>`, `<li>` bullets) into crisp Unicode TUI art,
-///   while keeping 100% of `<img>`, `<picture>`, `<video>`, `<canvas>` natively pixel-rendered!
+/// v6.1 Top-Layer Priority + Shadow DOM + Same-Origin Iframe + HTML/React/Vue TUI Extractor:
+/// - Walks `<dialog open>`, `[role="dialog"]`, `[aria-modal="true"]`, CMP cookie banners, and high-z
+///   `position: fixed` overlays FIRST so cookie modals NEVER starve behind `MAX_BLOCKS` / `BUDGET_MS`.
+/// - Recursively descends into open `shadowRoot`s AND same-origin `iframe.contentDocument`s with
+///   exact `(ox, oy)` coordinate offsets and injects transparent/metrics styles into them too!
+/// - Strips all ASCII control chars (including `\x07` BEL) so webpages can never vibrate Termux.
 pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_rows: usize) -> String {
     let mode_flag = if txt_mode { "true" } else { "false" };
     let tui_flag = if tui_widgets { "true" } else { "false" };
@@ -743,22 +756,20 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
         r#"(() => {{
   const txtMode = {mode_flag};
   const tuiMode = {tui_flag};
-  let stHide = document.getElementById('__tgb_txt_style');
-  let stMet = document.getElementById('__tgb_txt_metrics');
-  let stTui = document.getElementById('__tgb_tui_style');
   if (!txtMode) {{
     window.__tgb_txt_active = false;
     window.__tgb_tui_active = false;
-    if (stHide) stHide.remove();
-    if (stMet) stMet.remove();
-    if (stTui) stTui.remove();
+    for (const id of ['__tgb_txt_style', '__tgb_txt_metrics', '__tgb_tui_style']) {{
+      const s = document.getElementById(id);
+      if (s) s.remove();
+    }}
     return '';
   }}
   window.__tgb_txt_active = true;
   window.__tgb_tui_active = tuiMode;
   if (!document.body) return '';
+  if (!window.__tgb_extra_roots) window.__tgb_extra_roots = [];
 
-  const styleRoot = document.head || document.documentElement;
   const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 390);
   const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 640);
   const tCols = {t_cols};
@@ -771,88 +782,157 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
   const gridKey = `${{tCols}}x${{tRows}}_${{Math.round(vw)}}x${{Math.round(vh)}}`;
   let needsRepaint = false;
 
-  if (styleRoot && (!stMet || stMet.getAttribute('data-g') !== gridKey)) {{
-    if (!stMet) {{
-      stMet = document.createElement('style');
-      stMet.id = '__tgb_txt_metrics';
-      styleRoot.appendChild(stMet);
+  const METRICS_CSS = `
+    body, p, div, span, a, li, td, th, h1, h2, h3, h4, h5, h6, article, section, blockquote, figcaption, dd, dt, pre, code, label, strong, b, em, small, time {{
+      font-size: ${{fontPx}}px !important;
+      line-height: ${{linePx}}px !important;
     }}
-    stMet.setAttribute('data-g', gridKey);
-    stMet.textContent = `
-      html:not(#_a):not(#_b):not(#_c) body,
-      html:not(#_a):not(#_b):not(#_c) p,
-      html:not(#_a):not(#_b):not(#_c) div,
-      html:not(#_a):not(#_b):not(#_c) span,
-      html:not(#_a):not(#_b):not(#_c) a,
-      html:not(#_a):not(#_b):not(#_c) li,
-      html:not(#_a):not(#_b):not(#_c) td,
-      html:not(#_a):not(#_b):not(#_c) th,
-      html:not(#_a):not(#_b):not(#_c) h1,
-      html:not(#_a):not(#_b):not(#_c) h2,
-      html:not(#_a):not(#_b):not(#_c) h3,
-      html:not(#_a):not(#_b):not(#_c) h4,
-      html:not(#_a):not(#_b):not(#_c) h5,
-      html:not(#_a):not(#_b):not(#_c) h6,
-      html:not(#_a):not(#_b):not(#_c) article,
-      html:not(#_a):not(#_b):not(#_c) section,
-      html:not(#_a):not(#_b):not(#_c) blockquote,
-      html:not(#_a):not(#_b):not(#_c) figcaption,
-      html:not(#_a):not(#_b):not(#_c) dd,
-      html:not(#_a):not(#_b):not(#_c) dt,
-      html:not(#_a):not(#_b):not(#_c) pre,
-      html:not(#_a):not(#_b):not(#_c) code,
-      html:not(#_a):not(#_b):not(#_c) label,
-      html:not(#_a):not(#_b):not(#_c) strong,
-      html:not(#_a):not(#_b):not(#_c) b,
-      html:not(#_a):not(#_b):not(#_c) em,
-      html:not(#_a):not(#_b):not(#_c) small,
-      html:not(#_a):not(#_b):not(#_c) time {{
-        font-size: ${{fontPx}}px !important;
-        line-height: ${{linePx}}px !important;
-      }}
-    `;
-    void document.body.offsetHeight;
-    needsRepaint = true;
-  }}
+  `;
+  const DOC_METRICS_CSS = `
+    html:not(#_a):not(#_b):not(#_c) body,
+    html:not(#_a):not(#_b):not(#_c) p,
+    html:not(#_a):not(#_b):not(#_c) div,
+    html:not(#_a):not(#_b):not(#_c) span,
+    html:not(#_a):not(#_b):not(#_c) a,
+    html:not(#_a):not(#_b):not(#_c) li,
+    html:not(#_a):not(#_b):not(#_c) td,
+    html:not(#_a):not(#_b):not(#_c) th,
+    html:not(#_a):not(#_b):not(#_c) h1,
+    html:not(#_a):not(#_b):not(#_c) h2,
+    html:not(#_a):not(#_b):not(#_c) h3,
+    html:not(#_a):not(#_b):not(#_c) h4,
+    html:not(#_a):not(#_b):not(#_c) h5,
+    html:not(#_a):not(#_b):not(#_c) h6,
+    html:not(#_a):not(#_b):not(#_c) article,
+    html:not(#_a):not(#_b):not(#_c) section,
+    html:not(#_a):not(#_b):not(#_c) blockquote,
+    html:not(#_a):not(#_b):not(#_c) figcaption,
+    html:not(#_a):not(#_b):not(#_c) dd,
+    html:not(#_a):not(#_b):not(#_c) dt,
+    html:not(#_a):not(#_b):not(#_c) pre,
+    html:not(#_a):not(#_b):not(#_c) code,
+    html:not(#_a):not(#_b):not(#_c) label,
+    html:not(#_a):not(#_b):not(#_c) strong,
+    html:not(#_a):not(#_b):not(#_c) b,
+    html:not(#_a):not(#_b):not(#_c) em,
+    html:not(#_a):not(#_b):not(#_c) small,
+    html:not(#_a):not(#_b):not(#_c) time {{
+      font-size: ${{fontPx}}px !important;
+      line-height: ${{linePx}}px !important;
+    }}
+  `;
+  const HIDE_CSS_DOC = `
+    html:not(#_a):not(#_b):not(#_c) *,
+    html:not(#_a):not(#_b):not(#_c) *::before,
+    html:not(#_a):not(#_b):not(#_c) *::after,
+    html:not(#_a):not(#_b):not(#_c) ::placeholder {{
+      color: transparent !important;
+      -webkit-text-fill-color: transparent !important;
+      -webkit-text-stroke-color: transparent !important;
+      text-shadow: none !important;
+      text-decoration: none !important;
+      text-decoration-color: transparent !important;
+      caret-color: transparent !important;
+    }}
+    html:not(#_a):not(#_b):not(#_c) ul,
+    html:not(#_a):not(#_b):not(#_c) ol,
+    html:not(#_a):not(#_b):not(#_c) li {{
+      list-style-type: none !important;
+      list-style-image: none !important;
+    }}
+  `;
+  const HIDE_CSS_SHADOW = `
+    :host, *, *::before, *::after, ::placeholder {{
+      color: transparent !important;
+      -webkit-text-fill-color: transparent !important;
+      -webkit-text-stroke-color: transparent !important;
+      text-shadow: none !important;
+      text-decoration: none !important;
+      text-decoration-color: transparent !important;
+      caret-color: transparent !important;
+    }}
+    ul, ol, li {{ list-style-type: none !important; list-style-image: none !important; }}
+  `;
+  const TUI_CSS_DOC = `
+    html:not(#_a):not(#_b):not(#_c) [data-tgb-w="1"] {{
+      border-color: transparent !important;
+      box-shadow: none !important;
+      outline: none !important;
+      background-image: none !important;
+    }}
+    html:not(#_a):not(#_b):not(#_c) hr,
+    html:not(#_a):not(#_b):not(#_c) [role="separator"] {{
+      border-color: transparent !important;
+      background: transparent !important;
+    }}
+  `;
+  const TUI_CSS_SHADOW = `
+    [data-tgb-w="1"] {{ border-color: transparent !important; box-shadow: none !important; outline: none !important; background-image: none !important; }}
+    hr, [role="separator"] {{ border-color: transparent !important; background: transparent !important; }}
+  `;
 
-  if (tuiMode) {{
-    if (styleRoot && !stTui) {{
-      stTui = document.createElement('style');
-      stTui.id = '__tgb_tui_style';
-      stTui.textContent = `
-        html:not(#_a):not(#_b):not(#_c) [data-tgb-w="1"] {{
-          border-color: transparent !important;
-          box-shadow: none !important;
-          outline: none !important;
-          background-image: none !important;
-        }}
-        html:not(#_a):not(#_b):not(#_c) hr,
-        html:not(#_a):not(#_b):not(#_c) [role="separator"] {{
-          border-color: transparent !important;
-          background: transparent !important;
-        }}
-      `;
-      styleRoot.appendChild(stTui);
+  function ensureStylesInRoot(root, ownerDoc, isShadow, injectHideNow) {{
+    if (!root || !ownerDoc) return;
+    const container = isShadow ? root : (ownerDoc.head || ownerDoc.documentElement);
+    if (!container) return;
+    const find = (id) => isShadow ? root.querySelector('#' + id) : ownerDoc.getElementById(id);
+    if (isShadow || ownerDoc !== document) {{
+      if (!window.__tgb_extra_roots.includes(root)) window.__tgb_extra_roots.push(root);
+    }}
+    let sm = find('__tgb_txt_metrics');
+    if (!sm || sm.getAttribute('data-g') !== gridKey) {{
+      if (!sm) {{
+        sm = ownerDoc.createElement('style');
+        sm.id = '__tgb_txt_metrics';
+        container.appendChild(sm);
+      }}
+      sm.setAttribute('data-g', gridKey);
+      sm.textContent = isShadow ? METRICS_CSS : DOC_METRICS_CSS;
+      if (!isShadow && ownerDoc.body) void ownerDoc.body.offsetHeight;
       needsRepaint = true;
     }}
-  }} else if (stTui) {{
-    stTui.remove();
-    for (const el of document.querySelectorAll('[data-tgb-w]')) el.removeAttribute('data-tgb-w');
-    needsRepaint = true;
+    let st = find('__tgb_tui_style');
+    if (tuiMode) {{
+      if (!st) {{
+        st = ownerDoc.createElement('style');
+        st.id = '__tgb_tui_style';
+        st.textContent = isShadow ? TUI_CSS_SHADOW : TUI_CSS_DOC;
+        container.appendChild(st);
+        needsRepaint = true;
+      }}
+    }} else if (st) {{
+      st.remove();
+      try {{ for (const el of root.querySelectorAll('[data-tgb-w]')) el.removeAttribute('data-tgb-w'); }} catch(_) {{}}
+      needsRepaint = true;
+    }}
+    if (injectHideNow) {{
+      let sh = find('__tgb_txt_style');
+      if (!sh) {{
+        sh = ownerDoc.createElement('style');
+        sh.id = '__tgb_txt_style';
+        sh.textContent = isShadow ? HIDE_CSS_SHADOW : HIDE_CSS_DOC;
+        container.appendChild(sh);
+        if (!isShadow && ownerDoc.body) void ownerDoc.body.offsetHeight;
+        needsRepaint = true;
+      }}
+    }}
   }}
 
+  ensureStylesInRoot(document, document, false, false);
+  const pendingHideRoots = [[document, document, false]];
+
   const t0 = performance.now();
-  const BUDGET_MS = 32;
+  const BUDGET_MS = 42;
   let timedOut = false;
   let visited = 0;
 
   const pmX = (v) => Math.max(0, Math.min(10000, Math.round((v / vw) * 10000)));
   const pmY = (v) => Math.max(0, Math.min(10000, Math.round((v / vh) * 10000)));
-  const clean = (s) => String(s || '').replace(/[\r\n|\x1c\x1e\x1f]+/g, ' ');
+  const clean = (s) => String(s || '').replace(/[\x00-\x1f\x7f|]+/g, ' ');
 
   const out = [];
 
-  // 1. Visible image/video/canvas obstacles — ALWAYS rendered natively in Octant!
+  // 1. Visible image/video/canvas obstacles in main document — ALWAYS rendered natively in Octant!
   const imgs = document.querySelectorAll('img, video, canvas, picture');
   for (let i = 0; i < imgs.length && i < 120; i++) {{
     const m = imgs[i];
@@ -865,8 +945,8 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
     out.push(`IMG|${{pmX(r.left)}}|${{pmY(r.top)}}|${{pmX(r.right)}}|${{pmY(r.bottom)}}`);
   }}
 
-  const SKIP = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','LINK','SVG','IMG','VIDEO','AUDIO','CANVAS','IFRAME','OBJECT','OPTION']);
-  const BLOCK_TAGS = new Set(['P','H1','H2','H3','H4','H5','H6','LI','TD','TH','DT','DD','BLOCKQUOTE','FIGCAPTION','PRE','SECTION','ARTICLE','MAIN','ASIDE','NAV','HEADER','FOOTER','DIV','UL','OL','DL','TABLE','TR','FORM','FIELDSET','BUTTON','SUMMARY']);
+  const SKIP = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','LINK','SVG','IMG','VIDEO','AUDIO','CANVAS','OBJECT','OPTION']);
+  const BLOCK_TAGS = new Set(['P','H1','H2','H3','H4','H5','H6','LI','TD','TH','DT','DD','BLOCKQUOTE','FIGCAPTION','PRE','SECTION','ARTICLE','MAIN','ASIDE','NAV','HEADER','FOOTER','DIV','UL','OL','DL','TABLE','TR','FORM','FIELDSET','BUTTON','SUMMARY','DIALOG']);
 
   function hasDirectText(el) {{
     if (!el) return false;
@@ -899,15 +979,15 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
     return '-';
   }}
 
-  function resolveBg(el) {{
+  function resolveBg(el, win) {{
     let p = el;
     let steps = 0;
     while (p && p.nodeType === 1 && steps < 6) {{
-      const cs = getComputedStyle(p);
+      const cs = win.getComputedStyle(p);
       if (cs.backgroundImage && cs.backgroundImage.includes('url(')) return '-';
       const c = parseCssRgb(cs.backgroundColor);
       if (c !== '-') return c;
-      p = p.parentElement;
+      p = p.parentElement || (p.getRootNode && p.getRootNode().host) || null;
       steps++;
     }}
     return '-';
@@ -915,7 +995,6 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
 
   function resolveFg(el, cs) {{
     if (el.__tgb_c) return el.__tgb_c;
-    // Neutralize any inline `color: ... !important` that would beat our stylesheet!
     if (el.style && el.style.getPropertyPriority && el.style.getPropertyPriority('color') === 'important') {{
       const rawC = el.style.getPropertyValue('color');
       if (rawC && rawC !== 'transparent') {{
@@ -934,28 +1013,57 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
     return '-';
   }}
 
-  function innerBoxOf(r, cs) {{
+  function innerBoxOf(r, ox, oy, cs) {{
     if (r.width < 4 || r.height < 4) return null;
     const pl = parseFloat(cs.paddingLeft || '0') || 0;
     const pr = parseFloat(cs.paddingRight || '0') || 0;
     const bl = parseFloat(cs.borderLeftWidth || '0') || 0;
     const br = parseFloat(cs.borderRightWidth || '0') || 0;
-    const l = r.left + pl + bl;
-    const rr = r.right - pr - br;
-    if (rr - l < 4) return {{ l: r.left, r: r.right, t: r.top, b: r.bottom }};
-    return {{ l, r: rr, t: r.top, b: r.bottom }};
+    const l = r.left + ox + pl + bl;
+    const rr = r.right + ox - pr - br;
+    const t = r.top + oy;
+    const b = r.bottom + oy;
+    if (rr - l < 4) return {{ l: r.left + ox, r: r.right + ox, t, b }};
+    return {{ l, r: rr, t, b }};
   }}
 
-  // Occlusion check: ignores stretched `<a>` link overlays & translucent gradients so big hero titles NEVER vanish!
-  function isOccludedByOverlay(el, cx, cy) {{
-    if (cx < 0 || cx >= vw || cy < 0 || cy >= vh) return true;
-    const hit = document.elementFromPoint(cx, cy);
+  function isOccludedByOverlay(el, doc, win, ox, oy, gx, gy, inPriorityModal) {{
+    if (gx < 0 || gx >= vw || gy < 0 || gy >= vh) return true;
+    // Top-layer priority modals & same-origin iframes are checked only within their own doc/root
+    const lx = gx - ox;
+    const ly = gy - oy;
+    let hit = null;
+    try {{
+      const rootNode = el.getRootNode ? el.getRootNode() : doc;
+      if (rootNode && typeof rootNode.elementFromPoint === 'function') {{
+        hit = rootNode.elementFromPoint(lx, ly);
+      }} else {{
+        hit = doc.elementFromPoint(lx, ly);
+      }}
+    }} catch (_) {{ return false; }}
     if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return false;
+    if (inPriorityModal) {{
+      // Never drop modal text just because another non-opaque element sits over it inside the same modal
+      let q = hit;
+      let s = 0;
+      while (q && q.nodeType === 1 && s < 4) {{
+        if (q.contains(el)) return false;
+        const qcs = win.getComputedStyle(q);
+        const m = (qcs.backgroundColor || '').match(/[\d.]+/g);
+        if (m && m.length >= 3) {{
+          const a = m.length >= 4 ? parseFloat(m[3]) : 1;
+          if (a > 0.85) return true;
+        }}
+        q = q.parentElement;
+        s++;
+      }}
+      return false;
+    }}
     let p = hit;
     let steps = 0;
     while (p && p.nodeType === 1 && steps < 6) {{
       if (p.contains(el)) return false;
-      const pcs = getComputedStyle(p);
+      const pcs = win.getComputedStyle(p);
       if (pcs.backgroundImage && pcs.backgroundImage.includes('url(')) return true;
       const m = (pcs.backgroundColor || '').match(/[\d.]+/g);
       if (m && m.length >= 3) {{
@@ -975,19 +1083,19 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
     }}
   }}
 
-  function emitWidget(kind, el, r, clip, active, cs, href, label) {{
-    const l = Math.max(clip.l, r.left);
-    const rr = Math.min(clip.r, r.right);
-    const t = Math.max(clip.t, r.top);
-    const b = Math.min(clip.b, r.bottom);
+  function emitWidget(kind, el, r, ox, oy, doc, win, clip, active, cs, href, label, inModal) {{
+    const l = Math.max(clip.l, r.left + ox);
+    const rr = Math.min(clip.r, r.right + ox);
+    const t = Math.max(clip.t, r.top + oy);
+    const b = Math.min(clip.b, r.bottom + oy);
     if (rr - l < 4 || b - t < 2) return false;
     if (b <= 0 || t >= vh || rr <= 0 || l >= vw) return false;
     const cx = (l + rr) * 0.5;
     const cy = (t + b) * 0.5;
-    if (kind !== 'HR' && kind !== 'BQ' && isOccludedByOverlay(el, cx, cy)) return false;
+    if (kind !== 'HR' && kind !== 'BQ' && isOccludedByOverlay(el, doc, win, ox, oy, cx, cy, inModal)) return false;
     const dir = cs.direction === 'rtl' ? 'R' : 'L';
     const fg = resolveFg(el, cs);
-    const bg = resolveBg(el);
+    const bg = resolveBg(el, win);
     const bfg = parseCssRgb(cs.borderTopColor);
     const safeHref = href ? clean(href) : '-';
     const safeLbl = clean(label).replace(/\s+/g, ' ').trim();
@@ -996,43 +1104,34 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
     return true;
   }}
 
-  // Detect visual HTML + React/Vue interactive controls to convert to crisp ASCII/Box-Drawing TUI art!
-  // Returns true if element was converted as a self-contained widget (so walker skips recursing into its children).
-  function tryConvertTuiWidget(el, r, clip, cs, activeHref) {{
+  function tryConvertTuiWidget(el, r, ox, oy, doc, win, clip, cs, activeHref, inModal) {{
     if (!tuiMode || !r) return false;
     const tag = el.tagName;
     const role = (el.getAttribute('role') || '').toLowerCase();
 
-    // 1. Horizontal divider
     if (tag === 'HR' || role === 'separator') {{
-      if (r.width >= 20) emitWidget('HR', el, r, clip, false, cs, '', '');
+      if (r.width >= 20) emitWidget('HR', el, r, ox, oy, doc, win, clip, false, cs, '', '', inModal);
       return true;
     }}
-
-    // 2. Blockquote vertical bar (draw bar, still recurse into text!)
     if (tag === 'BLOCKQUOTE') {{
-      emitWidget('BQ', el, r, clip, false, cs, '', '');
+      emitWidget('BQ', el, r, ox, oy, doc, win, clip, false, cs, '', '', inModal);
       return false;
     }}
-
-    // 3. Checkbox / Radio / React-Vue Switch
     if (role === 'switch') {{
       const on = el.getAttribute('aria-checked') === 'true' || el.getAttribute('data-state') === 'checked';
-      emitWidget('SWI', el, r, clip, on, cs, '', '');
+      emitWidget('SWI', el, r, ox, oy, doc, win, clip, on, cs, '', '', inModal);
       return true;
     }}
     if (role === 'checkbox' || (tag === 'INPUT' && (el.type || '').toLowerCase() === 'checkbox')) {{
       const chk = tag === 'INPUT' ? !!el.checked : el.getAttribute('aria-checked') === 'true';
-      emitWidget('CHK', el, r, clip, chk, cs, '', '');
+      emitWidget('CHK', el, r, ox, oy, doc, win, clip, chk, cs, '', '', inModal);
       return true;
     }}
     if (role === 'radio' || (tag === 'INPUT' && (el.type || '').toLowerCase() === 'radio')) {{
       const chk = tag === 'INPUT' ? !!el.checked : el.getAttribute('aria-checked') === 'true';
-      emitWidget('RAD', el, r, clip, chk, cs, '', '');
+      emitWidget('RAD', el, r, ox, oy, doc, win, clip, chk, cs, '', '', inModal);
       return true;
     }}
-
-    // 4. Native <select> or React/Vue ComboBox
     if (tag === 'SELECT' || role === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox') {{
       if (hasMediaChild(el) && !(el.innerText || '').trim()) return false;
       let lbl = '';
@@ -1042,21 +1141,18 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
       }} else {{
         lbl = el.value || el.innerText || el.textContent || el.getAttribute('aria-label') || '';
       }}
-      if (emitWidget('CBO', el, r, clip, el === document.activeElement, cs, '', lbl)) return true;
+      if (emitWidget('CBO', el, r, ox, oy, doc, win, clip, el === doc.activeElement, cs, '', lbl, inModal)) return true;
       return false;
     }}
-
-    // 5. Tabs (HTML / React / Vue `[role="tab"]`)
     if (role === 'tab' && !hasMediaChild(el)) {{
       const lbl = (el.innerText || el.textContent || '').trim();
       if (lbl && lbl.length <= 40) {{
         const sel = el.getAttribute('aria-selected') === 'true' || el.getAttribute('data-state') === 'active';
         const href = (tag === 'A' && el.href) ? el.href : activeHref;
-        if (emitWidget('TAB', el, r, clip, sel, cs, href, lbl)) return true;
+        if (emitWidget('TAB', el, r, ox, oy, doc, win, clip, sel, cs, href, lbl, inModal)) return true;
       }}
     }}
 
-    // 6. Buttons: <button>, <input type=submit/button/reset>, React/Vue [role="button"], or styled button <a>
     const inpType = tag === 'INPUT' ? (el.type || 'text').toLowerCase() : '';
     const isNativeBtn = tag === 'BUTTON' || (tag === 'INPUT' && (inpType === 'submit' || inpType === 'button' || inpType === 'reset'));
     const isAriaBtn = role === 'button';
@@ -1070,12 +1166,11 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
       }}
     }}
     if (isNativeBtn || isAriaBtn || isStyledLinkBtn) {{
-      // NEVER replace icon-only or photo-card buttons (keep Google magnifying glass, hamburger & news cards as pixels!)
       if (hasMediaChild(el)) return false;
       const lbl = (tag === 'INPUT' ? (el.value || 'OK') : (el.innerText || el.textContent || '')).trim();
       if (!lbl || lbl.length > 48 || r.height > 76) return false;
       const href = (tag === 'A' && el.href) ? el.href : activeHref;
-      if (emitWidget('BTN', el, r, clip, el === document.activeElement, cs, href, lbl)) return true;
+      if (emitWidget('BTN', el, r, ox, oy, doc, win, clip, el === doc.activeElement, cs, href, lbl, inModal)) return true;
     }}
 
     return false;
@@ -1083,16 +1178,18 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
 
   const blocks = new Map();
   let blockCount = 0;
-  const MAX_BLOCKS = 350;
+  const MAX_BLOCKS = 420;
   let nextBlockId = 1;
+  const walkedPriority = new WeakSet();
+  const collectedInputs = [];
 
-  function ensureBlock(id, ownerEl, box, align, dir, fg, bg) {{
+  function ensureBlock(id, ownerEl, doc, win, ox, oy, box, align, dir, fg, bg, inModal) {{
     let b = blocks.get(id);
     if (!b) {{
       if (blockCount >= MAX_BLOCKS) return null;
       blockCount++;
       b = {{
-        el: ownerEl, box, align, dir, fg, bg,
+        el: ownerEl, doc, win, ox, oy, box, align, dir, fg, bg, inModal,
         minL: Infinity, maxR: -Infinity, minT: Infinity, maxB: -Infinity,
         text: ''
       }};
@@ -1101,63 +1198,104 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
     return b;
   }}
 
-  function walk(el, clip, blockId, blockEl, blockBox, blockAlign, blockDir, activeHref, bulletPrefix) {{
-    if (timedOut || blockCount >= MAX_BLOCKS) return;
+  function walk(el, doc, win, ox, oy, clip, blockId, blockEl, blockBox, blockAlign, blockDir, activeHref, bulletPrefix, inModal, depth) {{
+    if (timedOut || blockCount >= MAX_BLOCKS || depth > 40) return;
     if (!el || el.nodeType !== 1 || SKIP.has(el.tagName)) return;
     if (el.id === '__tgb_media_lightbox') return;
+    if (!inModal && walkedPriority.has(el)) return;
 
     if ((++visited & 31) === 0 && (performance.now() - t0) > BUDGET_MS) {{
       timedOut = true;
       return;
     }}
 
-    const isRoot = (el === document.body || el === document.documentElement);
+    const isRoot = (el === doc.body || el === doc.documentElement);
     const r = isRoot ? null : el.getBoundingClientRect();
 
+    // Handle <iframe>: descend into same-origin iframe, or emit IMG obstacle for cross-origin iframe
+    if (el.tagName === 'IFRAME') {{
+      if (!r || r.width < 20 || r.height < 20) return;
+      const il = Math.max(clip.l, r.left + ox);
+      const ir = Math.min(clip.r, r.right + ox);
+      const it = Math.max(clip.t, r.top + oy);
+      const ib = Math.min(clip.b, r.bottom + oy);
+      if (ir - il < 16 || ib - it < 16) return;
+      if (ib <= 0 || it >= vh || ir <= 0 || il >= vw) return;
+      const ics = win.getComputedStyle(el);
+      if (ics.display === 'none' || ics.visibility === 'hidden' || parseFloat(ics.opacity || '1') < 0.05) return;
+      try {{
+        const idoc = el.contentDocument;
+        const iwin = el.contentWindow;
+        if (idoc && iwin && idoc.body) {{
+          ensureStylesInRoot(idoc, idoc, false, false);
+          pendingHideRoots.push([idoc, idoc, false]);
+          walk(idoc.body, idoc, iwin, r.left + ox, r.top + oy, {{ l: il, t: it, r: ir, b: ib }}, nextBlockId++, idoc.body, {{ l: il, t: it, r: ir, b: ib }}, 'L', 'L', '', '', inModal, depth + 1);
+          return;
+        }}
+      }} catch (_) {{}}
+      // Cross-origin iframe: mark as media obstacle so underlying page text never bleeds over it!
+      out.push(`IMG|${{pmX(il)}}|${{pmY(it)}}|${{pmX(ir)}}|${{pmY(ib)}}`);
+      return;
+    }}
+
+    const cs = win.getComputedStyle(el);
+    if (cs.display === 'none' || parseFloat(cs.opacity || '1') < 0.05) return;
+    if (cs.visibility === 'hidden' && el.childElementCount === 0 && !el.shadowRoot) return;
+
+    // Safe viewport culling using computed `position` (never drops CSS-class `position: fixed` modals!)
     if (r && r.height >= 2 && r.width >= 2) {{
-      if (r.bottom < -30 || r.top > vh + 30 || r.right < -30 || r.left > vw + 30) {{
-        const pos = el.style && el.style.position;
-        if (pos !== 'fixed' && pos !== 'sticky') return;
+      const gT = r.top + oy;
+      const gB = r.bottom + oy;
+      const gL = r.left + ox;
+      const gR = r.right + ox;
+      if (gB < -30 || gT > vh + 30 || gR < -30 || gL > vw + 30) {{
+        if (cs.position !== 'fixed' && cs.position !== 'sticky' && !el.shadowRoot) return;
       }}
     }}
 
-    const cs = getComputedStyle(el);
-    if (cs.display === 'none' || parseFloat(cs.opacity || '1') < 0.05) return;
-    if (cs.visibility === 'hidden' && el.childElementCount === 0) return;
-
-    // Text inputs/textareas are handled in step 2; check buttons/checkboxes/radios/selects here!
+    // Form inputs & selects
     if (el.tagName === 'INPUT') {{
       const t = (el.type || 'text').toLowerCase();
       if (t === 'checkbox' || t === 'radio' || t === 'submit' || t === 'button' || t === 'reset') {{
-        tryConvertTuiWidget(el, r, clip, cs, activeHref);
+        tryConvertTuiWidget(el, r, ox, oy, doc, win, clip, cs, activeHref, inModal);
+      }} else if (t !== 'hidden') {{
+        collectedInputs.push({{ el, doc, win, ox, oy, clip, inModal }});
       }}
       return;
     }}
-    if (el.tagName === 'TEXTAREA') return;
+    if (el.tagName === 'TEXTAREA') {{
+      collectedInputs.push({{ el, doc, win, ox, oy, clip, inModal }});
+      return;
+    }}
     if (el.tagName === 'SELECT') {{
-      tryConvertTuiWidget(el, r, clip, cs, activeHref);
+      tryConvertTuiWidget(el, r, ox, oy, doc, win, clip, cs, activeHref, inModal);
+      return;
+    }}
+    const roleLower = (el.getAttribute('role') || '').toLowerCase();
+    if (roleLower === 'textbox' || roleLower === 'searchbox') {{
+      collectedInputs.push({{ el, doc, win, ox, oy, clip, inModal }});
       return;
     }}
 
     let nextClip = clip;
     if (r) {{
-      const ox = cs.overflowX || cs.overflow || 'visible';
-      const oy = cs.overflowY || cs.overflow || 'visible';
-      const clipsX = ox === 'hidden' || ox === 'clip' || ox === 'scroll' || ox === 'auto';
-      const clipsY = oy === 'hidden' || oy === 'clip' || oy === 'scroll' || oy === 'auto';
+      const oxFlow = cs.overflowX || cs.overflow || 'visible';
+      const oyFlow = cs.overflowY || cs.overflow || 'visible';
+      const clipsX = oxFlow === 'hidden' || oxFlow === 'clip' || oxFlow === 'scroll' || oxFlow === 'auto';
+      const clipsY = oyFlow === 'hidden' || oyFlow === 'clip' || oyFlow === 'scroll' || oyFlow === 'auto';
       if (clipsX || clipsY) {{
-        const nl = clipsX ? Math.max(clip.l, r.left) : clip.l;
-        const nr = clipsX ? Math.min(clip.r, r.right) : clip.r;
-        const nt = clipsY ? Math.max(clip.t, r.top) : clip.t;
-        const nb = clipsY ? Math.min(clip.b, r.bottom) : clip.b;
+        const nl = clipsX ? Math.max(clip.l, r.left + ox) : clip.l;
+        const nr = clipsX ? Math.min(clip.r, r.right + ox) : clip.r;
+        const nt = clipsY ? Math.max(clip.t, r.top + oy) : clip.t;
+        const nb = clipsY ? Math.min(clip.b, r.bottom + oy) : clip.b;
         if (nr - nl < 3 || nb - nt < 3) return;
         if (nb <= 0 || nt >= vh || nr <= 0 || nl >= vw) return;
         nextClip = {{ l: nl, t: nt, r: nr, b: nb }};
       }}
     }}
 
-    // Try converting HTML / React / Vue interactive UI controls to crisp Unicode TUI widgets
-    if (!isRoot && tryConvertTuiWidget(el, r, nextClip, cs, activeHref)) {{
+    // Convert HTML / React / Vue interactive UI controls to crisp Unicode TUI widgets
+    if (!isRoot && tryConvertTuiWidget(el, r, ox, oy, doc, win, nextClip, cs, activeHref, inModal)) {{
       return;
     }}
 
@@ -1171,13 +1309,12 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
     if (!isRoot && isOwnBox(el, cs)) {{
       curBlockId = nextBlockId++;
       curBlockEl = el;
-      const ib = r ? innerBoxOf(r, cs) : null;
+      const ib = r ? innerBoxOf(r, ox, oy, cs) : null;
       if (ib) curBlockBox = ib;
       curDir = cs.direction === 'rtl' ? 'R' : 'L';
       const ta = cs.textAlign || '';
       curAlign = ta === 'center' ? 'C' : (ta === 'right' || ta === 'end' ? 'R' : (curDir === 'R' ? 'R' : 'L'));
 
-      // Convert list bullets into crisp Unicode characters (`• ` or `1. `) instead of blurry pixel dots!
       if (el.tagName === 'LI' && el.parentElement) {{
         const pTag = el.parentElement.tagName;
         const inNav = !!(el.closest && el.closest('nav, header, [role="tablist"], [role="menubar"]'));
@@ -1202,6 +1339,19 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
       }}
     }}
 
+    // Descend into open Shadow DOM (e.g. Usercentrics / CookieYes / Web Components)
+    if (el.shadowRoot) {{
+      ensureStylesInRoot(el.shadowRoot, doc, true, false);
+      pendingHideRoots.push([el.shadowRoot, doc, true]);
+      for (let sc = el.shadowRoot.firstChild; sc; sc = sc.nextSibling) {{
+        if (timedOut || blockCount >= MAX_BLOCKS) break;
+        if (sc.nodeType === 1) {{
+          walk(sc, doc, win, ox, oy, nextClip, curBlockId, curBlockEl, curBlockBox, curAlign, curDir, href, pendingBullet, inModal, depth + 1);
+          pendingBullet = '';
+        }}
+      }}
+    }}
+
     const elVisible = cs.visibility !== 'hidden';
     let cachedFg = null;
     let cachedBg = null;
@@ -1215,20 +1365,20 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
         if (!txt.trim()) continue;
         if (!r || r.width < 2 || r.height < 2) continue;
 
-        let tTop = r.top;
-        if (isFinite(lastImgBottom) && lastImgBottom > tTop && lastImgBottom < r.bottom - 4) {{
+        let tTop = r.top + oy;
+        if (isFinite(lastImgBottom) && lastImgBottom > tTop && lastImgBottom < (r.bottom + oy) - 4) {{
           tTop = lastImgBottom;
         }}
-        const l = Math.max(nextClip.l, r.left);
-        const rr = Math.min(nextClip.r, r.right);
+        const l = Math.max(nextClip.l, r.left + ox);
+        const rr = Math.min(nextClip.r, r.right + ox);
         const t = Math.max(nextClip.t, tTop);
-        const b = Math.min(nextClip.b, r.bottom);
+        const b = Math.min(nextClip.b, r.bottom + oy);
         if (rr - l < 2 || b - t < 2) continue;
         if (b <= 0 || t >= vh || rr <= 0 || l >= vw) continue;
 
         if (cachedFg === null) {{
           cachedFg = resolveFg(el, cs);
-          cachedBg = resolveBg(el);
+          cachedBg = resolveBg(el, win);
         }}
 
         const boxClip = curBlockBox ? {{
@@ -1238,7 +1388,7 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
           b: Math.min(nextClip.b, curBlockBox.b)
         }} : nextClip;
 
-        const blk = ensureBlock(curBlockId, curBlockEl || el, boxClip, curAlign, curDir, cachedFg, cachedBg);
+        const blk = ensureBlock(curBlockId, curBlockEl || el, doc, win, ox, oy, boxClip, curAlign, curDir, cachedFg, cachedBg, inModal);
         if (!blk) break;
         if (l < blk.minL) blk.minL = l;
         if (rr > blk.maxR) blk.maxR = rr;
@@ -1256,16 +1406,49 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
           if (blk && blk.text) blk.text += '\x1c';
         }} else if (child.tagName === 'IMG' || child.tagName === 'PICTURE') {{
           const ir = child.getBoundingClientRect();
-          if (ir.height >= 16 && ir.bottom > lastImgBottom) lastImgBottom = ir.bottom;
+          if (ir.height >= 16 && (ir.bottom + oy) > lastImgBottom) lastImgBottom = ir.bottom + oy;
         }} else {{
-          walk(child, nextClip, curBlockId, curBlockEl, curBlockBox, curAlign, curDir, href, pendingBullet);
+          walk(child, doc, win, ox, oy, nextClip, curBlockId, curBlockEl, curBlockBox, curAlign, curDir, href, pendingBullet, inModal, depth + 1);
           pendingBullet = '';
         }}
       }}
     }}
   }}
 
-  walk(document.body, {{ l: 0, t: 0, r: vw, b: vh }}, 0, document.body, null, 'L', 'L', '', '');
+  const vpClip = {{ l: 0, t: 0, r: vw, b: vh }};
+
+  // PASS 1 (PRIORITY): Walk visible Top-Layer dialogs, cookie consent CMPs, and high-z fixed overlays FIRST!
+  const priorityRoots = [];
+  const seenPrio = new Set();
+  function addPriority(el) {{
+    if (!el || el.nodeType !== 1 || el === document.body || el === document.documentElement || seenPrio.has(el)) return;
+    if (el.id === '__tgb_media_lightbox') return;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || parseFloat(cs.opacity || '1') < 0.05) return;
+    const r = el.getBoundingClientRect();
+    if (r.width < 20 || r.height < 20) return;
+    if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) return;
+    seenPrio.add(el);
+    priorityRoots.push(el);
+  }}
+  for (const el of document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], #onetrust-consent-sdk, #CybotCookiebotDialog, #didomi-host, #usercentrics-root, #qc-cmp2-container, [id*="cookie" i], [id*="consent" i]')) {{
+    addPriority(el);
+  }}
+  for (let ch = document.body.firstElementChild; ch; ch = ch.nextElementSibling) {{
+    if (seenPrio.has(ch) || ch.id === '__tgb_media_lightbox') continue;
+    const cs = getComputedStyle(ch);
+    const zi = parseInt(cs.zIndex || '0', 10) || 0;
+    if ((cs.position === 'fixed' && zi >= 20) || ch.shadowRoot) {{
+      addPriority(ch);
+    }}
+  }}
+  for (const pr of priorityRoots) {{
+    walkedPriority.add(pr);
+    walk(pr, document, window, 0, 0, vpClip, nextBlockId++, pr, null, 'L', 'L', '', '', true, 0);
+  }}
+
+  // PASS 2: Walk main document body (skips already-walked priority modals via `walkedPriority`)
+  walk(document.body, document, window, 0, 0, vpClip, 0, document.body, null, 'L', 'L', '', '', false, 0);
 
   for (const blk of blocks.values()) {{
     const plain = blk.text.replace(/\x1e[^\x1f]*\x1f/g, '').replace(/[\x1e\x1c]/g, ' ').trim();
@@ -1285,7 +1468,7 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
     const cy = (fitsOneLine && boxH <= Math.max(cellH * 8, 76))
       ? (boxT + boxB) * 0.5
       : (blk.minT + blk.maxB) * 0.5;
-    if (blk.el && isOccludedByOverlay(blk.el, cx, cy)) continue;
+    if (blk.el && isOccludedByOverlay(blk.el, blk.doc, blk.win, blk.ox, blk.oy, cx, cy, blk.inModal)) continue;
 
     if (fitsOneLine && boxH <= Math.max(cellH * 8, 76)) {{
       out.push(`BLK|${{pmX(drawL)}}|${{pmY(cy)}}|${{pmX(drawR)}}|${{pmY(boxB)}}|S|${{blk.align}}|${{blk.dir}}|${{blk.fg}}|${{blk.bg}}|${{blk.text}}`);
@@ -1294,22 +1477,30 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
     }}
   }}
 
-  // 2. Form text inputs & textareas (drawn as crisp TUI Input boxes in TUI mode, or centered text in TXT mode)
-  const active = document.activeElement;
-  const inputs = document.querySelectorAll('input, textarea, [role="textbox"], [role="searchbox"]');
-  for (let i = 0; i < inputs.length && i < 60; i++) {{
-    const el = inputs[i];
+  // 2. Emit collected form text inputs & textareas (from main doc, modals, Shadow DOMs, and same-origin iframes)
+  for (let i = 0; i < collectedInputs.length && i < 60; i++) {{
+    const item = collectedInputs[i];
+    const el = item.el;
+    const doc = item.doc;
+    const win = item.win;
+    const ox = item.ox;
+    const oy = item.oy;
+    const clip = item.clip;
     const type = (el.type || 'text').toLowerCase();
-    if (el.tagName === 'INPUT' && (type === 'hidden' || type === 'checkbox' || type === 'radio' || type === 'submit' || type === 'button' || type === 'reset')) continue;
     const r = el.getBoundingClientRect();
     if (r.width < 10 || r.height < 8) continue;
-    if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
-    const cs = getComputedStyle(el);
+    const l = Math.max(clip.l, r.left + ox);
+    const rr = Math.min(clip.r, r.right + ox);
+    const t = Math.max(clip.t, r.top + oy);
+    const b = Math.min(clip.b, r.bottom + oy);
+    if (rr - l < 8 || b - t < 6) continue;
+    if (b <= 0 || t >= vh || rr <= 0 || l >= vw) continue;
+    const cs = win.getComputedStyle(el);
     if (cs.visibility === 'hidden' || cs.display === 'none') continue;
-    const cx = (r.left + r.right) * 0.5;
-    const cy = (r.top + r.bottom) * 0.5;
-    if (isOccludedByOverlay(el, cx, cy)) continue;
-    const isFocused = (el === active);
+    const cx = (l + rr) * 0.5;
+    const cy = (t + b) * 0.5;
+    if (isOccludedByOverlay(el, doc, win, ox, oy, cx, cy, item.inModal)) continue;
+    const isFocused = (el === doc.activeElement);
     let rawVal = (typeof el.value === 'string') ? el.value : (el.innerText || '');
     let val = type === 'password' ? '*'.repeat(rawVal.length) : rawVal;
     let fgRgb = '-';
@@ -1322,45 +1513,21 @@ pub fn build_extract_js(txt_mode: bool, tui_widgets: bool, cols: usize, view_row
     if (isFocused) val = val + '█';
     if (tuiMode) {{
       const dir = cs.direction === 'rtl' ? 'R' : 'L';
-      const bgRgb = resolveBg(el);
+      const bgRgb = resolveBg(el, win);
       const bfg = parseCssRgb(cs.borderTopColor);
       markWidgetEl(el);
-      out.push(`WGT|INP|${{pmX(r.left)}}|${{pmY(r.top)}}|${{pmX(r.right)}}|${{pmY(r.bottom)}}|${{isFocused ? '1' : '0'}}|${{dir}}|${{fgRgb}}|${{bgRgb}}|${{bfg}}|-|${{clean(val)}}`);
+      out.push(`WGT|INP|${{pmX(l)}}|${{pmY(t)}}|${{pmX(rr)}}|${{pmY(b)}}|${{isFocused ? '1' : '0'}}|${{dir}}|${{fgRgb}}|${{bgRgb}}|${{bfg}}|-|${{clean(val)}}`);
     }} else if (val) {{
       const dir = cs.direction === 'rtl' ? 'R' : 'L';
-      const bgRgb = resolveBg(el);
-      out.push(`BLK|${{pmX(r.left + 4)}}|${{pmY(cy)}}|${{pmX(r.right - 4)}}|${{pmY(r.bottom)}}|S|${{dir}}|${{dir}}|${{fgRgb}}|${{bgRgb}}|${{clean(val)}}`);
+      const bgRgb = resolveBg(el, win);
+      out.push(`BLK|${{pmX(l + 4)}}|${{pmY(cy)}}|${{pmX(rr - 4)}}|${{pmY(b)}}|S|${{dir}}|${{dir}}|${{fgRgb}}|${{bgRgb}}|${{clean(val)}}`);
     }}
   }}
 
-  // Ensure high-specificity (3,0,1) transparent-text CSS is always present as LAST stylesheet!
-  if (window.__tgb_txt_active && styleRoot) {{
-    if (!stHide) {{
-      stHide = document.createElement('style');
-      stHide.id = '__tgb_txt_style';
-      stHide.textContent = `
-        html:not(#_a):not(#_b):not(#_c) *,
-        html:not(#_a):not(#_b):not(#_c) *::before,
-        html:not(#_a):not(#_b):not(#_c) *::after,
-        html:not(#_a):not(#_b):not(#_c) ::placeholder {{
-          color: transparent !important;
-          -webkit-text-fill-color: transparent !important;
-          -webkit-text-stroke-color: transparent !important;
-          text-shadow: none !important;
-          text-decoration: none !important;
-          text-decoration-color: transparent !important;
-          caret-color: transparent !important;
-        }}
-        html:not(#_a):not(#_b):not(#_c) ul,
-        html:not(#_a):not(#_b):not(#_c) ol,
-        html:not(#_a):not(#_b):not(#_c) li {{
-          list-style-type: none !important;
-          list-style-image: none !important;
-        }}
-      `;
-      styleRoot.appendChild(stHide);
-      void document.body.offsetHeight;
-      needsRepaint = true;
+  // Ensure high-specificity transparent-text CSS is injected into main doc + all visited Shadow DOMs & same-origin iframes!
+  if (window.__tgb_txt_active) {{
+    for (const [rt, od, isSh] of pendingHideRoots) {{
+      ensureStylesInRoot(rt, od, isSh, true);
     }}
   }}
   if (needsRepaint) out.unshift('REPAINT');

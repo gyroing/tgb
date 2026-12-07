@@ -2165,7 +2165,7 @@ fn main() {
             let cur_url = &engine.active_tab().url;
             let tab_tag = format!("T{}/{}", engine.active + 1, engine.len());
             let wasm_tag = if wasm_srv.is_running() { "WASM" } else { "OFF" };
-            let mode_tag = if overlay.enabled { if overlay.tui_widgets { "V60-TUI" } else { "V60-TXT" } } else { "V60-PIX" };
+            let mode_tag = if overlay.enabled { if overlay.tui_widgets { "V61-TUI" } else { "V61-TXT" } } else { "V61-PIX" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
             let z = engine.active_tab().zoom;
             let z_tag = if z != 100 { format!("|{}%", z) } else { String::new() };

@@ -286,7 +286,8 @@ impl HybridCompositor {
                     if rtl_guard {
                         final_fg.2 = (final_fg.2 & !1) | ((col & 1) as u8);
                     }
-                    back[idx] = Cell { ch, fg: final_fg, bg, rtl_guard };
+                    let safe_ch = if ch.is_control() { ' ' } else { ch };
+                    back[idx] = Cell { ch: safe_ch, fg: final_fg, bg, rtl_guard };
                 }
             };
 
@@ -450,6 +451,9 @@ impl HybridCompositor {
                 if c >= limit || ch == '\n' || ch == '\r' {
                     break;
                 }
+                if ch.is_control() {
+                    continue;
+                }
                 let idx = span.row * self.cols + c;
                 let bg = span.bg.unwrap_or(self.back[idx].bg);
                 let mut fg = span.fg;
@@ -489,6 +493,7 @@ impl HybridCompositor {
             if c >= self.cols {
                 break;
             }
+            let ch = if ch.is_control() { ' ' } else { ch };
             self.back[row * self.cols + c] = Cell {
                 ch,
                 fg,
@@ -602,7 +607,8 @@ impl HybridCompositor {
                     );
                     last_bg = Some(cell.bg);
                 }
-                let _ = write!(self.out, "{}", cell.ch);
+                let safe_ch = if cell.ch.is_control() { ' ' } else { cell.ch };
+                let _ = write!(self.out, "{}", safe_ch);
                 self.front[idx] = cell;
                 cursor = Some((col + 1, row));
             }

@@ -47,7 +47,8 @@ pub fn install_page_bridge(webview: &WebView, mobile_ua: bool, txt_mode: bool, t
                 st.id = '__tgb_adblock_fit';
                 st.textContent = `
                   html, body {{ max-width: 100vw !important; overflow-x: hidden !important; box-sizing: border-box !important; }}
-                  img, video, picture, canvas, iframe {{ max-width: 100% !important; height: auto !important; }}
+                  img, video, picture, canvas {{ max-width: 100% !important; height: auto !important; }}
+                  iframe {{ max-width: 100% !important; }}
                   ins.adsbygoogle, [id^="google_ads"], [id*="div-gpt-ad"], [class*="adsbygoogle"],
                   [class*="ad-banner"], [class*="ad_banner"], [class*="ad-container"], [class*="ad-slot"],
                   [class*="sponsored-"], [data-ad], [data-ad-slot], [aria-label*="advertisement" i],
@@ -266,61 +267,147 @@ pub fn smart_scroll_edge_js(to_bottom: bool) -> String {
     )
 }
 
-/// True Browser Nested-Element Hit-Testing & Event Dispatch:
-/// - Walks from the DEEPEST element at `(px, py)` upward to find the INNERMOST interactive target
-///   (supporting nested buttons inside cards/links, `cursor:pointer` React/Vue divs, Shadow DOM, inputs, videos, and banner close buttons).
-/// - Opens `target="_blank"` links in-place (NEVER spawns spurious tabs!).
-/// - Returns `VIDEO:<url>` if user clicks a `<video>` that Servo cannot decode natively so Rust launches the FFmpeg Octant player!
+/// True Browser Multi-Layer Hit-Testing & Realistic Event Dispatch (v6.1):
+/// - Uses `elementsFromPoint` to pierce transparent backdrops and overlays.
+/// - Descends recursively into open `shadowRoot`s AND same-origin `iframe.contentDocument`s
+///   with exact local coordinate translation `(x - rect.left, y - rect.top)`.
+/// - Dispatches the full browser event sequence (`pointerover -> mouseover -> pointerenter ->
+///   mouseenter -> pointerdown -> mousedown -> focus -> pointerup -> mouseup -> click`)
+///   with `pointerId: 1, isPrimary: true, detail: 1` from the target window's own constructors
+///   so cookie consent dialogs (OneTrust/Cookiebot/Didomi/Usercentrics), React, and Vue respond reliably!
 pub fn build_deep_click_js(px: usize, py: usize) -> String {
     format!(
         r#"(() => {{
-            function deepestAt(x, y) {{
-                let el = document.elementFromPoint(x, y);
-                while (el && el.shadowRoot) {{
-                    const inner = el.shadowRoot.elementFromPoint(x, y);
-                    if (!inner || inner === el) break;
-                    el = inner;
-                }}
-                return el;
-            }}
-
-            function isInteractive(el) {{
+            function isInteractive(el, win) {{
                 if (!el || el.nodeType !== 1) return false;
                 const tag = el.tagName;
                 if (tag === 'A' && el.hasAttribute('href')) return true;
-                if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'LABEL' || tag === 'SUMMARY' || tag === 'VIDEO') return true;
+                if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'LABEL' || tag === 'SUMMARY' || tag === 'VIDEO' || tag === 'OPTION') return true;
                 const role = (el.getAttribute('role') || '').toLowerCase();
-                if (role === 'button' || role === 'link' || role === 'tab' || role === 'menuitem' || role === 'checkbox' || role === 'switch' || role === 'option') return true;
-                if (el.hasAttribute('onclick') || (el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1')) return true;
+                if (role === 'button' || role === 'link' || role === 'tab' || role === 'menuitem' || role === 'checkbox' || role === 'radio' || role === 'switch' || role === 'option' || role === 'combobox' || role === 'textbox' || role === 'searchbox') return true;
+                if (el.hasAttribute('onclick') || el.hasAttribute('jsaction') || el.hasAttribute('ng-click') || el.hasAttribute('@click') || (el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1')) return true;
                 const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + String(el.className || '')).toLowerCase();
-                if (/close|dismiss/.test(lbl)) return true;
+                if (/close|dismiss|accept|agree|consent|reject|decline/.test(lbl) && tag !== 'DIV' && tag !== 'SECTION') return true;
                 try {{
-                    if (getComputedStyle(el).cursor === 'pointer' && tag !== 'BODY' && tag !== 'HTML') return true;
+                    const cs = win.getComputedStyle(el);
+                    if (cs.cursor === 'pointer' && tag !== 'BODY' && tag !== 'HTML') return true;
                 }} catch (_) {{}}
                 return false;
             }}
 
-            function findInnermostInteractive(raw) {{
+            function findInnermostInteractive(raw, doc, win) {{
                 let p = raw;
-                while (p && p !== document.body && p !== document.documentElement) {{
-                    if (isInteractive(p)) return p;
-                    p = p.parentElement || (p.getRootNode && p.getRootNode().host) || null;
+                while (p && p !== doc.body && p !== doc.documentElement) {{
+                    if (isInteractive(p, win)) return p;
+                    const parent = p.parentElement;
+                    if (parent) {{
+                        p = parent;
+                    }} else {{
+                        const root = p.getRootNode ? p.getRootNode() : null;
+                        p = (root && root.host) ? root.host : null;
+                    }}
                 }}
                 return null;
             }}
 
-            let rawEl = deepestAt({0}, {1});
-            let hitEl = findInnermostInteractive(rawEl);
-            if (!hitEl) {{
-                const probes = [[{0}-5,{1}], [{0}+5,{1}], [{0},{1}-5], [{0},{1}+5]];
+            function isOpaqueLayer(el, win) {{
+                if (!el || el.nodeType !== 1) return false;
+                if (el.tagName === 'BODY' || el.tagName === 'HTML') return false;
+                try {{
+                    const cs = win.getComputedStyle(el);
+                    if (cs.backgroundImage && cs.backgroundImage.includes('url(')) return true;
+                    const m = (cs.backgroundColor || '').match(/[\d.]+/g);
+                    if (m && m.length >= 3) {{
+                        const a = m.length >= 4 ? parseFloat(m[3]) : 1;
+                        if (a > 0.78) return true;
+                    }}
+                }} catch (_) {{}}
+                return false;
+            }}
+
+            function resolveHit(root, doc, win, x, y, depth) {{
+                if (depth > 8 || !root) return null;
+                let list = [];
+                try {{
+                    if (typeof root.elementsFromPoint === 'function') {{
+                        list = Array.from(root.elementsFromPoint(x, y) || []);
+                    }} else if (typeof root.elementFromPoint === 'function') {{
+                        const one = root.elementFromPoint(x, y);
+                        if (one) list = [one];
+                    }}
+                }} catch (_) {{}}
+                if (!list.length) return null;
+
+                let fallbackRaw = null;
+                for (let i = 0; i < list.length && i < 12; i++) {{
+                    const el = list[i];
+                    if (!el || el.nodeType !== 1) continue;
+                    if (el.id === '__tgb_media_lightbox') continue;
+
+                    // 1. Descend into open Shadow DOM
+                    if (el.shadowRoot) {{
+                        const inner = resolveHit(el.shadowRoot, doc, win, x, y, depth + 1);
+                        if (inner && inner.hitEl) return inner;
+                        if (!fallbackRaw && inner && inner.rawEl) fallbackRaw = inner;
+                    }}
+
+                    // 2. Descend into same-origin <iframe> with local coordinates
+                    if (el.tagName === 'IFRAME') {{
+                        try {{
+                            const idoc = el.contentDocument;
+                            const iwin = el.contentWindow;
+                            if (idoc && iwin && idoc.body) {{
+                                const ir = el.getBoundingClientRect();
+                                const lx = x - ir.left;
+                                const ly = y - ir.top;
+                                if (lx >= 0 && ly >= 0 && lx <= ir.width && ly <= ir.height) {{
+                                    const inner = resolveHit(idoc, idoc, iwin, lx, ly, depth + 1);
+                                    if (inner) return inner;
+                                }}
+                            }} else {{
+                                // Cross-origin iframe at point
+                                return {{ rawEl: el, hitEl: el, doc, win, cx: x, cy: y, isIframeCrossOrigin: true }};
+                            }}
+                        }} catch (_) {{
+                            return {{ rawEl: el, hitEl: el, doc, win, cx: x, cy: y, isIframeCrossOrigin: true }};
+                        }}
+                    }}
+
+                    const hit = findInnermostInteractive(el, doc, win);
+                    if (hit) {{
+                        return {{ rawEl: el, hitEl: hit, doc, win, cx: x, cy: y, isIframeCrossOrigin: false }};
+                    }}
+                    if (!fallbackRaw) {{
+                        fallbackRaw = {{ rawEl: el, hitEl: null, doc, win, cx: x, cy: y, isIframeCrossOrigin: false }};
+                    }}
+                    // Stop piercing once we hit a solid opaque panel/modal surface (do not click through a dialog onto the page behind it!)
+                    if (isOpaqueLayer(el, win)) break;
+                }}
+                return fallbackRaw;
+            }}
+
+            let res = resolveHit(document, document, window, {0}, {1}, 0);
+            if (!res || !res.hitEl) {{
+                const probes = [[{0}-5,{1}], [{0}+5,{1}], [{0},{1}-5], [{0},{1}+5], [{0}-9,{1}], [{0}+9,{1}]];
                 for (const [qx, qy] of probes) {{
-                    const cand = deepestAt(qx, qy);
-                    const found = findInnermostInteractive(cand);
-                    if (found) {{ rawEl = cand; hitEl = found; break; }}
+                    const cand = resolveHit(document, document, window, qx, qy, 0);
+                    if (cand && cand.hitEl) {{ res = cand; break; }}
                 }}
             }}
-            if (!hitEl) hitEl = rawEl;
+            if (!res) return 'NOHIT';
+            const rawEl = res.rawEl;
+            const hitEl = res.hitEl || res.rawEl;
             if (!hitEl) return 'NOHIT';
+
+            const targetDoc = res.doc || document;
+            const targetWin = res.win || window;
+            const cx = res.cx;
+            const cy = res.cy;
+
+            if (res.isIframeCrossOrigin) {{
+                try {{ hitEl.focus(); }} catch (_) {{}}
+                return 'NAV';
+            }}
 
             // Video click: try native play; if Servo cannot decode (readyState===0 or error), hand off stream URL to FFmpeg player!
             const vid = hitEl.tagName === 'VIDEO' ? hitEl : (hitEl.closest ? hitEl.closest('video') : null);
@@ -346,57 +433,95 @@ pub fn build_deep_click_js(px: usize, py: usize) -> String {
             const fileInp = hitEl.tagName === 'INPUT' && (hitEl.type || '').toLowerCase() === 'file' ? hitEl : null;
             if (fileInp) {{ window.__tgb_file_input = fileInp; return 'UPLOAD'; }}
 
-            const opts = {{bubbles:true, cancelable:true, composed:true, view:window, clientX:{0}, clientY:{1}, button:0, buttons:1}};
+            const PE = targetWin.PointerEvent || window.PointerEvent;
+            const ME = targetWin.MouseEvent || window.MouseEvent;
+            const baseOpts = {{
+                bubbles: true, cancelable: true, composed: true, view: targetWin,
+                clientX: cx, clientY: cy, screenX: cx, screenY: cy,
+                button: 0, buttons: 1, detail: 1
+            }};
+            const pDownOpts = Object.assign({{ pointerId: 1, isPrimary: true, pointerType: 'mouse', width: 1, height: 1, pressure: 0.5 }}, baseOpts);
+            const pUpOpts = Object.assign({{ pointerId: 1, isPrimary: true, pointerType: 'mouse', width: 1, height: 1, pressure: 0 }}, baseOpts, {{ buttons: 0 }});
+            const mUpOpts = Object.assign({{}}, baseOpts, {{ buttons: 0 }});
+
             const dispatchOn = rawEl || hitEl;
-            try {{ dispatchOn.dispatchEvent(new PointerEvent('pointerdown', opts)); }} catch(_) {{}}
-            dispatchOn.dispatchEvent(new MouseEvent('mousedown', opts));
+
+            // 1. Hover + Press phase
+            try {{ dispatchOn.dispatchEvent(new PE('pointerover', pUpOpts)); }} catch(_) {{}}
+            try {{ dispatchOn.dispatchEvent(new ME('mouseover', mUpOpts)); }} catch(_) {{}}
+            try {{ dispatchOn.dispatchEvent(new PE('pointerenter', Object.assign({{}}, pUpOpts, {{ bubbles: false }}))); }} catch(_) {{}}
+            try {{ dispatchOn.dispatchEvent(new ME('mouseenter', Object.assign({{}}, mUpOpts, {{ bubbles: false }}))); }} catch(_) {{}}
+            try {{ dispatchOn.dispatchEvent(new PE('pointerdown', pDownOpts)); }} catch(_) {{}}
+            try {{ dispatchOn.dispatchEvent(new ME('mousedown', baseOpts)); }} catch(_) {{}}
 
             const isTextInp = (hitEl.tagName === 'TEXTAREA') || hitEl.isContentEditable
                 || (hitEl.tagName === 'INPUT' && !['checkbox','radio','submit','button','file','reset'].includes((hitEl.type || 'text').toLowerCase()));
             if (isTextInp) {{
-                hitEl.focus();
-                try {{ dispatchOn.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch(_) {{}}
-                dispatchOn.dispatchEvent(new MouseEvent('mouseup', opts));
-                dispatchOn.dispatchEvent(new MouseEvent('click', opts));
+                try {{ hitEl.focus(); }} catch(_) {{}}
+                try {{ dispatchOn.dispatchEvent(new PE('pointerup', pUpOpts)); }} catch(_) {{}}
+                try {{ dispatchOn.dispatchEvent(new ME('mouseup', mUpOpts)); }} catch(_) {{}}
+                try {{ dispatchOn.dispatchEvent(new ME('click', mUpOpts)); }} catch(_) {{}}
                 return 'INPUT';
             }}
 
-            try {{ dispatchOn.dispatchEvent(new PointerEvent('pointerup', opts)); }} catch(_) {{}}
-            dispatchOn.dispatchEvent(new MouseEvent('mouseup', opts));
+            // 2. Focus interactive control before release (required by many CMP & ARIA dialogs)
+            try {{ if (typeof hitEl.focus === 'function') hitEl.focus({{ preventScroll: true }}); }} catch(_) {{}}
 
-            // If innermost interactive element is an <a href>, dispatch bubbling click on rawEl;
-            // only return NAVURL if neither rawEl nor ancestors called preventDefault().
+            // 3. Release phase
+            try {{ dispatchOn.dispatchEvent(new PE('pointerup', pUpOpts)); }} catch(_) {{}}
+            try {{ dispatchOn.dispatchEvent(new ME('mouseup', mUpOpts)); }} catch(_) {{}}
+
+            // 4. Native toggle/label/summary controls: use native `.click()` so checkbox/radio/details state updates cleanly
+            const inpType = hitEl.tagName === 'INPUT' ? (hitEl.type || 'text').toLowerCase() : '';
+            if ((hitEl.tagName === 'INPUT' && (inpType === 'checkbox' || inpType === 'radio')) || hitEl.tagName === 'LABEL' || hitEl.tagName === 'SUMMARY') {{
+                try {{ hitEl.click(); }} catch(_) {{}}
+                return 'NAV';
+            }}
+
+            // 5. Links (`<a href>`): dispatch bubbling click with exact coordinates; follow href only if not prevented
             if (hitEl.tagName === 'A' && hitEl.href) {{
                 const rawHref = (hitEl.getAttribute('href') || '').trim();
-                const clickEv = new MouseEvent('click', opts);
+                const clickEv = new ME('click', mUpOpts);
                 const notCanceled = dispatchOn.dispatchEvent(clickEv);
                 if (notCanceled && rawHref && !rawHref.startsWith('#') && !rawHref.toLowerCase().startsWith('javascript:')) {{
-                    return 'NAVURL:' + hitEl.href;
+                    if (targetWin === window) return 'NAVURL:' + hitEl.href;
+                    try {{ targetWin.location.assign(hitEl.href); }} catch(_) {{}}
                 }}
                 return 'NAV';
             }}
 
-            // Nested buttons, toggles, React/Vue cursor:pointer cards, labels, checkboxes, banner close buttons:
-            // Dispatch bubbling click on rawEl; if hitEl is a native form control/button, also call hitEl.click() if not already triggered.
-            if (typeof hitEl.click === 'function' && (hitEl.tagName === 'BUTTON' || hitEl.tagName === 'INPUT' || hitEl.tagName === 'LABEL' || hitEl.tagName === 'SUMMARY')) {{
-                hitEl.click();
-            }} else {{
-                dispatchOn.dispatchEvent(new MouseEvent('click', opts));
+            // 6. Buttons, React/Vue controls, Cookie Consent Accept/Reject buttons:
+            //    Dispatch a single full-coordinate bubbling+composed MouseEvent('click') on `dispatchOn`
+            //    so listeners on inner spans, the button, React root, or document all receive real coordinates without double-firing!
+            const clickEv = new ME('click', mUpOpts);
+            const notCanceled = dispatchOn.dispatchEvent(clickEv);
+
+            // If this is a form submit button and its JS handler did not cancel default, submit the form natively
+            if (notCanceled && ((hitEl.tagName === 'BUTTON' && (hitEl.type || 'submit').toLowerCase() === 'submit') || (hitEl.tagName === 'INPUT' && inpType === 'submit'))) {{
+                if (hitEl.form) {{
+                    try {{
+                        if (typeof hitEl.form.requestSubmit === 'function') hitEl.form.requestSubmit(hitEl);
+                        else hitEl.form.submit();
+                    }} catch(_) {{}}
+                }}
             }}
 
-            // Guaranteed close for stubborn cookie/ad banner X buttons
+            // 7. Gentle fallback ONLY for stubborn close/dismiss X buttons on floating ad banners (never interferes with Accept/Consent saving!)
             const hint = ((hitEl.getAttribute && (hitEl.getAttribute('aria-label') || hitEl.getAttribute('title') || '')) + ' ' + String(hitEl.className || '') + ' ' + (hitEl.textContent || '')).toLowerCase();
-            if (/close|dismiss|cancel|بستن|رد|×|✕|✖/.test(hint)) {{
+            if (/^\s*(×|✕|✖|x)\s*$|close|dismiss|بستن/.test(hint) && !/accept|agree|allow|consent|تایید|قبول|پذیرش|موافقم/.test(hint)) {{
                 let p = hitEl;
-                while (p && p !== document.body) {{
-                    const st = getComputedStyle(p);
-                    if (st.position === 'fixed' || st.position === 'sticky' || p.getAttribute('role') === 'dialog' || /banner|modal|popup|cookie|consent|overlay|notice/i.test(String(p.className || p.id || ''))) {{
+                while (p && p !== targetDoc.body) {{
+                    let st = null;
+                    try {{ st = targetWin.getComputedStyle(p); }} catch(_) {{}}
+                    if (st && (st.position === 'fixed' || st.position === 'sticky' || p.getAttribute('role') === 'dialog' || /banner|modal|popup|overlay|notice/i.test(String(p.className || p.id || '')))) {{
                         const targetBanner = p;
                         setTimeout(() => {{
-                            if (targetBanner && targetBanner.isConnected && getComputedStyle(targetBanner).display !== 'none') {{
-                                targetBanner.style.setProperty('display', 'none', 'important');
-                            }}
-                        }}, 90);
+                            try {{
+                                if (targetBanner && targetBanner.isConnected && targetWin.getComputedStyle(targetBanner).display !== 'none') {{
+                                    targetBanner.style.setProperty('display', 'none', 'important');
+                                }}
+                            }} catch(_) {{}}
+                        }}, 160);
                         break;
                     }}
                     p = p.parentElement;
