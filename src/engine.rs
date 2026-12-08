@@ -1,6 +1,7 @@
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use crate::a11y_text::A11yStore;
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
@@ -73,11 +74,32 @@ pub struct TabDelegate {
     pub tab_id: u64,
     pub active_tab_id: Arc<AtomicU64>,
     pub frame_ready: Arc<AtomicBool>,
+    pub animating: Arc<AtomicBool>,
+    pub a11y: Arc<Mutex<A11yStore>>,
 }
 
 impl WebViewDelegate for TabDelegate {
     fn notify_new_frame_ready(&self, _webview: WebView) {
         if self.active_tab_id.load(Ordering::SeqCst) == self.tab_id {
+            self.frame_ready.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn notify_animating_changed(&self, _webview: WebView, animating: bool) {
+        if self.active_tab_id.load(Ordering::SeqCst) == self.tab_id {
+            self.animating.store(animating, Ordering::SeqCst);
+        }
+    }
+
+    fn notify_accessibility_tree_update(
+        &self,
+        _webview: WebView,
+        tree_update: servo::accesskit::TreeUpdate,
+    ) {
+        if self.active_tab_id.load(Ordering::SeqCst) == self.tab_id {
+            if let Ok(mut store) = self.a11y.lock() {
+                store.apply_update(tree_update);
+            }
             self.frame_ready.store(true, Ordering::SeqCst);
         }
     }
@@ -103,6 +125,9 @@ pub struct BrowserEngine {
     next_id: u64,
     pub active_tab_id: Arc<AtomicU64>,
     pub frame_ready: Arc<AtomicBool>,
+    pub animating: Arc<AtomicBool>,
+    pub a11y: Arc<Mutex<A11yStore>>,
+    pub a11y_enabled: bool,
 }
 
 impl BrowserEngine {
@@ -126,6 +151,9 @@ impl BrowserEngine {
             next_id: 1,
             active_tab_id,
             frame_ready,
+            animating: Arc::new(AtomicBool::new(false)),
+            a11y: Arc::new(Mutex::new(A11yStore::default())),
+            a11y_enabled: false,
         };
         eng.new_tab(servo, initial_url, size);
         eng
@@ -162,6 +190,8 @@ impl BrowserEngine {
             tab_id,
             active_tab_id: Arc::clone(&self.active_tab_id),
             frame_ready: Arc::clone(&self.frame_ready),
+            animating: Arc::clone(&self.animating),
+            a11y: Arc::clone(&self.a11y),
         });
         let wv = WebViewBuilder::new(servo, self.ctx.clone())
             .url(parsed)
@@ -169,6 +199,9 @@ impl BrowserEngine {
             .build();
         wv.resize(size);
         wv.set_focused(true);
+        if self.a11y_enabled {
+            wv.set_accessibility_active(true);
+        }
         if zoom != 100 {
             wv.set_page_zoom(zoom as f32 / 100.0);
         }
@@ -323,6 +356,17 @@ impl BrowserEngine {
     }
 
     /// Detects natively whether Servo's hit-tested cursor is a text I-beam (`Cursor::Text` / `IBeam`).
+    pub fn set_accessibility_active(&mut self, active: bool) {
+        self.a11y_enabled = active;
+        if !active {
+            if let Ok(mut s) = self.a11y.lock() {
+                s.clear();
+            }
+        }
+        self.active_tab().webview.set_accessibility_active(active);
+        self.frame_ready.store(true, Ordering::SeqCst);
+    }
+
     pub fn cursor_is_text(&self) -> bool {
         let dbg = format!("{:?}", self.active_tab().webview.cursor()).to_ascii_lowercase();
         dbg.contains("text") || dbg.contains("ibeam")

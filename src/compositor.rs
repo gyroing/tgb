@@ -6,6 +6,7 @@ pub struct Cell {
     pub ch: char,
     pub fg: (u8, u8, u8),
     pub bg: (u8, u8, u8),
+    pub rtl_guard: bool,
 }
 
 impl Default for Cell {
@@ -14,8 +15,20 @@ impl Default for Cell {
             ch: ' ',
             fg: (255, 255, 255),
             bg: (0, 0, 0),
+            rtl_guard: false,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct TextSpan {
+    pub col: usize,
+    pub row: usize,
+    pub clear_c0: usize,
+    pub clear_c1: usize,
+    pub max_cols: usize,
+    pub text: String,
+    pub fg: Option<(u8, u8, u8)>,
 }
 
 pub struct HybridCompositor {
@@ -96,7 +109,7 @@ impl HybridCompositor {
                 let src_base = r * cols;
                 for c in 0..cols {
                     let (ch, fg, bg) = cells[src_base + c];
-                    self.back[dst_base + c] = Cell { ch, fg, bg };
+                    self.back[dst_base + c] = Cell { ch, fg, bg, rtl_guard: false };
                 }
             }
         }
@@ -109,12 +122,72 @@ impl HybridCompositor {
         }
     }
 
+    /// Cleanly clears underlying pixelated text inside each AccessKit text box using its local
+    /// background color, then overlays crisp native terminal text (Persian/English) without touching photos/videos!
+    pub fn overlay_text(&mut self, spans: &[TextSpan]) {
+        for span in spans {
+            if span.row >= self.rows || span.col >= self.cols {
+                continue;
+            }
+            let c0 = span.clear_c0.min(self.cols);
+            let c1 = span.clear_c1.min(self.cols);
+            if c1 <= c0 {
+                continue;
+            }
+
+            // Sample local background color from the left/right edges of the text box
+            let sample_bg = self.back[span.row * self.cols + c0].bg;
+            let lum_bg = (sample_bg.0 as i32 * 3 + sample_bg.1 as i32 * 6 + sample_bg.2 as i32) / 10;
+            let mut fg = span.fg.unwrap_or_else(|| {
+                if lum_bg < 128 { (242, 245, 250) } else { (18, 20, 26) }
+            });
+            let lum_fg = (fg.0 as i32 * 3 + fg.1 as i32 * 6 + fg.2 as i32) / 10;
+            if (lum_fg - lum_bg).abs() < 85 {
+                fg = if lum_bg < 128 { (245, 247, 252) } else { (18, 20, 26) };
+            }
+
+            // 1. Clear underlying pixelated text cleanly to solid background
+            for c in c0..c1 {
+                self.back[span.row * self.cols + c] = Cell {
+                    ch: ' ',
+                    fg,
+                    bg: sample_bg,
+                    rtl_guard: false,
+                };
+            }
+
+            // 2. Draw crisp terminal glyphs with Termux BiDi-guard for RTL
+            let has_rtl = span.text.chars().any(crate::bidi::is_rtl_char);
+            let limit = (span.col + span.max_cols).min(self.cols);
+            let mut c = span.col;
+            for ch in span.text.chars() {
+                if c >= limit || ch == '\n' || ch == '\r' {
+                    break;
+                }
+                if ch.is_control() {
+                    continue;
+                }
+                let mut cell_fg = fg;
+                if has_rtl {
+                    cell_fg.2 = (cell_fg.2 & !1) | ((c & 1) as u8);
+                }
+                self.back[span.row * self.cols + c] = Cell {
+                    ch,
+                    fg: cell_fg,
+                    bg: sample_bg,
+                    rtl_guard: has_rtl,
+                };
+                c += 1;
+            }
+        }
+    }
+
     pub fn draw_bar(&mut self, row: usize, text: &str, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
         if row >= self.rows {
             return;
         }
         for col in 0..self.cols {
-            self.back[row * self.cols + col] = Cell { ch: ' ', fg, bg };
+            self.back[row * self.cols + col] = Cell { ch: ' ', fg, bg, rtl_guard: false };
         }
         let mut c = 0;
         for ch in text.chars() {
@@ -122,7 +195,7 @@ impl HybridCompositor {
                 break;
             }
             let safe_ch = if ch.is_control() { ' ' } else { ch };
-            self.back[row * self.cols + c] = Cell { ch: safe_ch, fg, bg };
+            self.back[row * self.cols + c] = Cell { ch: safe_ch, fg, bg, rtl_guard: false };
             c += 1;
         }
     }
@@ -166,6 +239,7 @@ impl HybridCompositor {
                         ch: ' ',
                         fg,
                         bg: row_bg,
+                        rtl_guard: false,
                     };
                 }
             }
@@ -184,6 +258,7 @@ impl HybridCompositor {
                     ch: safe_ch,
                     fg,
                     bg: row_bg,
+                    rtl_guard: false,
                 };
                 c += 1;
             }
@@ -212,7 +287,7 @@ impl HybridCompositor {
                 if cursor != Some((col, row)) {
                     let _ = write!(self.out, "\x1b[{};{}H", row + 1, col + 1);
                 }
-                if cell.ch != ' ' && last_fg != Some(cell.fg) {
+                if (cell.ch != ' ' || cell.rtl_guard) && last_fg != Some(cell.fg) {
                     let _ = write!(
                         self.out,
                         "\x1b[38;2;{};{};{}m",

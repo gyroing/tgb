@@ -1,3 +1,5 @@
+mod a11y_text;
+mod bidi;
 mod clipboard;
 mod compositor;
 mod engine;
@@ -101,6 +103,7 @@ fn main() {
     let mut bar_rows = if rows > 4 { 1 } else { 0 };
     let mut view_rows = rows.saturating_sub(bar_rows).max(1);
     let mut mobile_ua = true;
+    let mut txt_mode = false;
     let mut view_size = viewport_for_term(cols, view_rows, mobile_ua);
 
     let frame_ready = Arc::new(AtomicBool::new(true));
@@ -223,7 +226,8 @@ fn main() {
         if let Some(t) = cursor_check_at {
             if Instant::now() >= t {
                 cursor_check_at = None;
-                if ui_mode == UiMode::Nav && engine.cursor_is_text() {
+                let a11y_inp = engine.a11y.lock().map(|s| s.focused_is_text_input()).unwrap_or(false);
+                if ui_mode == UiMode::Nav && (engine.cursor_is_text() || a11y_inp) {
                     ui_mode = UiMode::Input;
                     toast_msg = "INPUT (Esc:Nav)".to_string();
                     bar_dirty = true;
@@ -781,6 +785,15 @@ fn main() {
                         engine.send_char(ch, Modifiers::empty());
                     }
                     UiMode::Nav => match raw_ch {
+                        't' | 'v' | 'V' => {
+                            txt_mode = !txt_mode;
+                            engine.set_accessibility_active(txt_mode);
+                            last_frame_hash = 0;
+                            force_next_draw = true;
+                            comp.invalidate_full_clear();
+                            toast_msg = if txt_mode { "TXT ON (AccessKit)".to_string() } else { "PIX MODE".to_string() };
+                            bar_dirty = true;
+                        }
                         'i' => {
                             ui_mode = UiMode::Input;
                             toast_msg = "INPUT (Esc:Nav)".to_string();
@@ -874,7 +887,10 @@ fn main() {
                 frame_ready.store(true, Ordering::SeqCst);
             }
 
-            let min_interval = if Instant::now() < active_input_until {
+            if engine.animating.load(Ordering::SeqCst) {
+                frame_ready.store(true, Ordering::SeqCst);
+            }
+            let min_interval = if Instant::now() < active_input_until || engine.animating.load(Ordering::SeqCst) {
                 Duration::from_millis(45)
             } else {
                 Duration::from_millis(140)
@@ -893,6 +909,12 @@ fn main() {
                         last_img_h = ih;
                         last_rgba = rgba;
                         comp.draw_rgba_octant(&last_rgba, last_img_w, last_img_h, bar_rows);
+                        if txt_mode {
+                            if let Ok(a11y) = engine.a11y.lock() {
+                                let spans = a11y.build_spans(view_size, cols, view_rows, bar_rows);
+                                comp.overlay_text(&spans);
+                            }
+                        }
                         frame_count += 1;
                         should_flush = true;
                     }
@@ -902,6 +924,12 @@ fn main() {
             } else if need_redraw_cached && !last_rgba.is_empty() {
                 need_redraw_cached = false;
                 comp.restore_base_cells();
+                if txt_mode {
+                    if let Ok(a11y) = engine.a11y.lock() {
+                        let spans = a11y.build_spans(view_size, cols, view_rows, bar_rows);
+                        comp.overlay_text(&spans);
+                    }
+                }
                 should_flush = true;
             }
         }
@@ -935,6 +963,7 @@ fn main() {
             let tab_tag = format!("T{}/{}", engine.active + 1, engine.len());
             let wasm_tag = if wasm_srv.is_running() { "WASM" } else { "OFF" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
+            let mode_tag = if txt_mode { "V72-TXT" } else { "V72-PIX" };
             let z = engine.active_tab().zoom;
             let z_tag = if z != 100 {
                 format!("|{}%", z)
@@ -968,10 +997,10 @@ fn main() {
                     format!(" VIDEO [{st}] {fps}fps | Space:Pause Esc:Back{extra}")
                 }
                 UiMode::Input => format!(
-                    " INPUT [{tab_tag}|{lang_tag}|V71-OCT|{ua_tag}{z_tag}] {fps}fps | {cur_url}{extra}"
+                    " INPUT [{tab_tag}|{lang_tag}|{mode_tag}|{ua_tag}{z_tag}] {fps}fps | {cur_url}{extra}"
                 ),
                 _ => format!(
-                    " TGB [{tab_tag}|{lang_tag}|V71-OCT|{ua_tag}{z_tag}|{wasm_tag}] {fps}fps | {cur_url}{extra}"
+                    " TGB [{tab_tag}|{lang_tag}|{mode_tag}|{ua_tag}{z_tag}|{wasm_tag}] {fps}fps | {cur_url}{extra}"
                 ),
             };
             let bg = match ui_mode {
