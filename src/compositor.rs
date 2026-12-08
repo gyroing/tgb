@@ -78,7 +78,7 @@ impl HybridCompositor {
         }
     }
 
-    /// Exact 1:1 Direct Octant Renderer + Area Box-Filter Downscaler (exact-36 127-step clustering).
+    /// Renders RGBA frame via CLAHE + 8x8 Bayer + Morphological Stroke + CIE-Lab K-Means Octant pipeline.
     pub fn draw_rgba_octant(&mut self, rgba: &[u8], width: usize, height: usize, row_offset: usize) {
         self.clear_viewport(row_offset);
         if width == 0 || height == 0 || rgba.is_empty() {
@@ -89,103 +89,15 @@ impl HybridCompositor {
         if cols == 0 || avail_rows == 0 {
             return;
         }
-        let dst_w = (cols * 2).max(1);
-        let dst_h = (avail_rows * 4).max(1);
-        let is_exact_1to1 = width == dst_w && height == dst_h;
-
-        if is_exact_1to1 {
-            for row in 0..avail_rows {
-                let dst_row = row + row_offset;
-                let row_cell_base = dst_row * cols;
-                let by = row * 4;
-                for col in 0..cols {
-                    let bx = col * 2;
-                    let mut block = [[0u8; 3]; 8];
-                    for dy in 0..4 {
-                        let rbase = (by + dy) * width + bx;
-                        let i0 = rbase * 4;
-                        let i1 = (rbase + 1) * 4;
-                        if i1 + 2 < rgba.len() {
-                            block[dy * 2] = [rgba[i0], rgba[i0 + 1], rgba[i0 + 2]];
-                            block[dy * 2 + 1] = [rgba[i1], rgba[i1 + 1], rgba[i1 + 2]];
-                        }
-                    }
-                    let (mask, fg, bg) = render::cluster_octant_exact(&block);
-                    let ch = if mask == 0 {
-                        ' '
-                    } else {
-                        char::from_u32(render::mask_to_octant(mask)).unwrap_or(' ')
-                    };
-                    self.back[row_cell_base + col] = Cell { ch, fg, bg };
+        let cells = render::render_rgba_to_octant_cells(rgba, width, height, cols, avail_rows, true);
+        if cells.len() == cols * avail_rows {
+            for r in 0..avail_rows {
+                let dst_base = (r + row_offset) * cols;
+                let src_base = r * cols;
+                for c in 0..cols {
+                    let (ch, fg, bg) = cells[src_base + c];
+                    self.back[dst_base + c] = Cell { ch, fg, bg };
                 }
-            }
-            self.base_cells.copy_from_slice(&self.back);
-            return;
-        }
-
-        let dst_w64 = dst_w as u64;
-        let dst_h64 = dst_h as u64;
-        let w64 = width as u64;
-        let h64 = height as u64;
-
-        let mut x_ranges = Vec::with_capacity(dst_w);
-        for cx in 0..dst_w {
-            let x0 = ((cx as u64 * w64) / dst_w64).min(w64 - 1) as usize;
-            let x1 = (((cx as u64 + 1) * w64) / dst_w64).clamp(x0 as u64 + 1, w64) as usize;
-            x_ranges.push((x0, x1));
-        }
-
-        for row in 0..avail_rows {
-            let dst_row = row + row_offset;
-            let row_cell_base = dst_row * cols;
-            let mut y_ranges = [(0usize, 1usize); 4];
-            for dy in 0..4 {
-                let cy = (row * 4 + dy) as u64;
-                let y0 = ((cy * h64) / dst_h64).min(h64 - 1) as usize;
-                let y1 = (((cy + 1) * h64) / dst_h64).clamp(y0 as u64 + 1, h64) as usize;
-                y_ranges[dy] = (y0, y1);
-            }
-
-            for col in 0..cols {
-                let mut block = [[0u8; 3]; 8];
-                for dy in 0..4 {
-                    let (y0, y1) = y_ranges[dy];
-                    let y_step = ((y1 - y0) / 3).max(1);
-                    for dx in 0..2 {
-                        let (x0, x1) = x_ranges[col * 2 + dx];
-                        let x_step = ((x1 - x0) / 3).max(1);
-                        let (mut sr, mut sg, mut sb, mut cnt) = (0u32, 0u32, 0u32, 0u32);
-                        let mut sy = y0;
-                        while sy < y1 {
-                            let row_off = sy * width;
-                            let mut sx = x0;
-                            while sx < x1 {
-                                let idx = (row_off + sx) * 4;
-                                if idx + 2 < rgba.len() {
-                                    sr += rgba[idx] as u32;
-                                    sg += rgba[idx + 1] as u32;
-                                    sb += rgba[idx + 2] as u32;
-                                    cnt += 1;
-                                }
-                                sx += x_step;
-                            }
-                            sy += y_step;
-                        }
-                        block[dy * 2 + dx] = if cnt > 0 {
-                            [(sr / cnt) as u8, (sg / cnt) as u8, (sb / cnt) as u8]
-                        } else {
-                            [0, 0, 0]
-                        };
-                    }
-                }
-
-                let (mask, fg, bg) = render::cluster_octant_exact(&block);
-                let ch = if mask == 0 {
-                    ' '
-                } else {
-                    char::from_u32(render::mask_to_octant(mask)).unwrap_or(' ')
-                };
-                self.back[row_cell_base + col] = Cell { ch, fg, bg };
             }
         }
         self.base_cells.copy_from_slice(&self.back);
@@ -280,6 +192,7 @@ impl HybridCompositor {
 
     pub fn flush(&mut self) -> io::Result<()> {
         self.out.clear();
+        self.out.extend_from_slice(b"\x1b[?2026h");
         if self.clear_screen {
             self.out.extend_from_slice(b"\x1b[0m\x1b[2J\x1b[3J\x1b[H");
             self.clear_screen = false;
@@ -323,8 +236,8 @@ impl HybridCompositor {
         }
 
         self.force_full = false;
-        if !self.out.is_empty() {
-            self.out.extend_from_slice(b"\x1b[0m");
+        if self.out.len() > 8 {
+            self.out.extend_from_slice(b"\x1b[0m\x1b[?2026l");
             let mut stdout = io::stdout().lock();
             stdout.write_all(&self.out)?;
             stdout.flush()?;

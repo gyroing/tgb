@@ -968,10 +968,10 @@ fn main() {
                     format!(" VIDEO [{st}] {fps}fps | Space:Pause Esc:Back{extra}")
                 }
                 UiMode::Input => format!(
-                    " INPUT [{tab_tag}|{lang_tag}|V70-NAT|{ua_tag}{z_tag}] {fps}fps | {cur_url}{extra}"
+                    " INPUT [{tab_tag}|{lang_tag}|V71-OCT|{ua_tag}{z_tag}] {fps}fps | {cur_url}{extra}"
                 ),
                 _ => format!(
-                    " TGB [{tab_tag}|{lang_tag}|V70-NAT|{ua_tag}{z_tag}|{wasm_tag}] {fps}fps | {cur_url}{extra}"
+                    " TGB [{tab_tag}|{lang_tag}|V71-OCT|{ua_tag}{z_tag}|{wasm_tag}] {fps}fps | {cur_url}{extra}"
                 ),
             };
             let bg = match ui_mode {
