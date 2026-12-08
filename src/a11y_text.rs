@@ -1,11 +1,10 @@
-//! 100% Native Servo AccessKit Text Overlay (ZERO JavaScript!)
+//! 100% Native Servo AccessKit Text Layout Engine (ZERO JavaScript!)
 //! - Traverses the live `servo::accesskit::TreeUpdate` tree from `root`
 //! - Prunes stale/detached nodes on every update so old pages never leave ghost text
-//! - Propagates ancestor `bounds()` to child `TextRun` / `StaticText` nodes that lack own bounds
-//! - Groups inline runs within the same block container (`Paragraph`, `Heading`, `ListItem`, etc.)
-//!   so Persian/English sentences and inline links flow naturally on the same line
-//! - Preserves per-character semantic tags (Normal, Link, Heading, Input/Cursor) across `bidi::to_visual_tagged`
-//! - Protects images, videos, and canvases so Octant graphics remain untouched
+//! - Filters out large non-text container/banner/layout boxes (`div`/`span`/wrapper divs) so
+//!   only genuine text runs, headings, links, buttons, and form inputs become crisp terminal text
+//! - Places every text line at its exact layout row & column without shifting or wrapping across
+//!   unrelated news cards/banners, and protects images/videos/canvases from text overlap
 
 use std::collections::{HashMap, HashSet};
 use dpi::PhysicalSize;
@@ -105,7 +104,7 @@ impl A11yStore {
         is_text_input_role(&format!("{:?}", node.role()).to_ascii_lowercase())
     }
 
-    /// Extracts crisp terminal text spans + clear-boxes from the live AccessKit tree.
+    /// Extracts crisp terminal text spans + clear-boxes from genuine text/control nodes only.
     pub fn build_spans(
         &self,
         vp: PhysicalSize<u32>,
@@ -142,7 +141,6 @@ impl A11yStore {
             }
         }
 
-        // Fallback if any nodes were not reached from `root`
         if blocks.is_empty() && obstacles.is_empty() {
             for &id in self.nodes.keys() {
                 if !visited.contains(&id) {
@@ -163,7 +161,7 @@ impl A11yStore {
             }
         }
 
-        // Sort top-to-bottom, left-to-right in reading order
+        // Reading order: top-to-bottom; for RTL rows, right-to-left (`c1` descending)
         blocks.sort_by(|a, b| a.r0.cmp(&b.r0).then_with(|| a.c0.cmp(&b.c0)));
 
         let mut img_busy = vec![false; total_rows * cols];
@@ -182,7 +180,6 @@ impl A11yStore {
                 continue;
             }
 
-            // Build tagged word stream so inline links/headings preserve their color through BiDi shaping
             let mut words: Vec<(String, SpanKind)> = Vec::new();
             let mut full_plain = String::new();
             for p in &blk.pieces {
@@ -330,7 +327,7 @@ impl A11yStore {
             inherited_kind
         };
 
-        // Text input controls are rendered directly with their current value & live cursor
+        // Text input controls
         if is_text_input_role(&role) {
             if let Some(b) = cur_bounds {
                 if rect_is_visible(b, vw, vh) {
@@ -364,8 +361,12 @@ impl A11yStore {
             return false;
         }
 
-        // Group inline runs within the same block container (`Paragraph`, `Heading`, `ListItem`, `Blockquote`, `Cell`, etc.)
-        if is_block_container_role(&role) && !node.children().is_empty() {
+        // Only group inline runs inside compact text/control blocks (prevents huge `div`/`span` news cards
+        // from turning entire multi-line banners/cards into one giant text block!)
+        let box_h_px = cur_bounds.map(|b| (b.y1 - b.y0).max(0.0)).unwrap_or(0.0);
+        let is_compact_block = is_compact_text_role(&role) && box_h_px <= 96.0;
+
+        if is_compact_block && !node.children().is_empty() {
             if let Some(b) = cur_bounds {
                 if rect_is_visible(b, vw, vh) {
                     let mut inline_pieces: Vec<StyledPiece> = Vec::new();
@@ -414,8 +415,9 @@ impl A11yStore {
             }
         }
 
-        // Leaf text or semantic element without rendered children: emit its own value/label
-        if !any_child_rendered {
+        // Leaf text or genuine text/heading/link/button leaf without children:
+        // Skip generic `generic`/`div`/`span` wrapper nodes that have huge bounds or no actual text value
+        if !any_child_rendered && is_genuine_leaf_text_role(&role) && box_h_px <= 96.0 {
             let raw = node
                 .value()
                 .filter(|s| !s.trim().is_empty())
@@ -468,7 +470,7 @@ impl A11yStore {
                 || crole == "video"
                 || crole == "svgroot"
                 || is_text_input_role(&crole)
-                || is_block_container_role(&crole)
+                || !is_inline_allowed_role(&crole)
             {
                 return false;
             }
@@ -521,25 +523,50 @@ fn is_text_input_role(role: &str) -> bool {
         || role == "spinbutton"
 }
 
-fn is_block_container_role(role: &str) -> bool {
+fn is_compact_text_role(role: &str) -> bool {
     matches!(
         role,
         "paragraph"
             | "heading"
             | "listitem"
             | "blockquote"
-            | "cell"
-            | "gridcell"
-            | "columnheader"
-            | "rowheader"
             | "button"
             | "link"
             | "label"
             | "caption"
-            | "term"
-            | "definition"
             | "code"
             | "pre"
+    )
+}
+
+fn is_inline_allowed_role(role: &str) -> bool {
+    matches!(
+        role,
+        "textrun"
+            | "statictext"
+            | "label"
+            | "link"
+            | "heading"
+            | "button"
+            | "code"
+            | "emphasis"
+            | "strong"
+    )
+}
+
+fn is_genuine_leaf_text_role(role: &str) -> bool {
+    matches!(
+        role,
+        "textrun"
+            | "statictext"
+            | "label"
+            | "heading"
+            | "link"
+            | "button"
+            | "paragraph"
+            | "listitem"
+            | "caption"
+            | "code"
     )
 }
 

@@ -149,12 +149,12 @@ impl HybridCompositor {
         }
     }
 
-    /// Cleanly clears underlying pixelated text inside each AccessKit text box using its local
-    /// majority background color, then overlays crisp native terminal text (Persian/English)
-    /// with per-character Link/Heading/Input coloring without touching photos/videos!
+    /// Cleanly clears underlying pixelated text only across the exact span columns `[c0..c1)`
+    /// of genuine text/link/heading/input nodes using local majority background color, leaving
+    /// all non-text Octant graphics, photos, and banners untouched.
     pub fn overlay_text(&mut self, spans: &[TextSpan]) {
         for span in spans {
-            if span.row >= self.rows || span.col >= self.cols {
+            if span.row >= self.rows || span.col >= self.cols || span.chars.is_empty() {
                 continue;
             }
             let c0 = span.clear_c0.min(self.cols);
@@ -163,7 +163,6 @@ impl HybridCompositor {
                 continue;
             }
 
-            // Pick majority background color across c0..c1 so a thin 1-cell border never darkens a white box
             let mut sample_bg = self.back[span.row * self.cols + c0].bg;
             let mut best_count = 0usize;
             for c in c0..c1 {
@@ -187,7 +186,6 @@ impl HybridCompositor {
             let lum_bg = (sample_bg.0 as i32 * 3 + sample_bg.1 as i32 * 6 + sample_bg.2 as i32) / 10;
             let base_fg = if lum_bg < 128 { (245, 247, 252) } else { (18, 20, 26) };
 
-            // 1. Clear underlying pixelated text cleanly to solid background
             for c in c0..c1 {
                 self.back[span.row * self.cols + c] = Cell {
                     ch: ' ',
@@ -197,10 +195,9 @@ impl HybridCompositor {
                 };
             }
 
-            // 2. Draw crisp terminal glyphs with Termux BiDi-guard for RTL and per-character styling
             let has_rtl = span.chars.iter().any(|&(ch, _)| crate::bidi::is_rtl_char(ch));
-            let limit = (span.col + span.max_cols).min(self.cols);
-            let mut c = span.col;
+            let limit = (span.col + span.max_cols).min(c1).min(self.cols);
+            let mut c = span.col.min(limit);
             for &(ch, kind) in &span.chars {
                 if c >= limit || ch == '\n' || ch == '\r' {
                     break;

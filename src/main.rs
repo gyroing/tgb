@@ -803,14 +803,16 @@ fn main() {
                         't' | 'v' | 'V' => {
                             txt_mode = !txt_mode;
                             engine.set_accessibility_active(txt_mode);
-                            engine.active_tab().webview.paint();
+                            if txt_mode {
+                                engine.active_tab().webview.paint();
+                            }
                             last_a11y_version = u64::MAX;
                             last_a11y_spans = 0;
                             last_frame_hash = 0;
                             force_next_draw = true;
                             need_redraw_cached = !last_rgba.is_empty();
                             comp.invalidate_full_clear();
-                            toast_msg = if txt_mode { "TXT ON".to_string() } else { "PIX MODE".to_string() };
+                            toast_msg = if txt_mode { "TXT MODE".to_string() } else { "PIX MODE".to_string() };
                             bar_dirty = true;
                         }
                         'i' => {
