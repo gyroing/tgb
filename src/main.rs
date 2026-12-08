@@ -136,6 +136,9 @@ fn main() {
     let mut last_img_w: usize = 0;
     let mut last_img_h: usize = 0;
     let mut last_frame_hash: u64 = 0;
+    let mut last_a11y_version: u64 = u64::MAX;
+    let mut last_a11y_spans: usize = 0;
+    let mut last_blink: bool = true;
     let mut force_next_draw = true;
     let mut need_redraw_cached = false;
     let mut pending_resize_rebuild_at: Option<Instant> = None;
@@ -282,6 +285,8 @@ fn main() {
                     }
                 }
                 TermEvent::TabNew => {
+                    if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                    last_a11y_version = u64::MAX;
                     engine.new_tab(&servo, "about:blank", view_size);
                     ui_mode = UiMode::UrlBar;
                     url_buf.clear();
@@ -310,6 +315,8 @@ fn main() {
                     }
                 }
                 TermEvent::TabNext => {
+                    if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                    last_a11y_version = u64::MAX;
                     engine.next();
                     engine.ensure_active_matches_size(&servo, view_size);
                     last_rgba.clear();
@@ -319,6 +326,8 @@ fn main() {
                     bar_dirty = true;
                 }
                 TermEvent::TabPrev => {
+                    if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                    last_a11y_version = u64::MAX;
                     engine.prev();
                     engine.ensure_active_matches_size(&servo, view_size);
                     last_rgba.clear();
@@ -328,6 +337,8 @@ fn main() {
                     bar_dirty = true;
                 }
                 TermEvent::TabSelect(n) => {
+                    if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                    last_a11y_version = u64::MAX;
                     engine.select_one_based(n);
                     engine.ensure_active_matches_size(&servo, view_size);
                     last_rgba.clear();
@@ -337,6 +348,8 @@ fn main() {
                     bar_dirty = true;
                 }
                 TermEvent::TabSelectLast => {
+                    if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                    last_a11y_version = u64::MAX;
                     engine.select_last();
                     engine.ensure_active_matches_size(&servo, view_size);
                     last_rgba.clear();
@@ -788,10 +801,14 @@ fn main() {
                         't' | 'v' | 'V' => {
                             txt_mode = !txt_mode;
                             engine.set_accessibility_active(txt_mode);
+                            engine.active_tab().webview.paint();
+                            last_a11y_version = u64::MAX;
+                            last_a11y_spans = 0;
                             last_frame_hash = 0;
                             force_next_draw = true;
+                            need_redraw_cached = !last_rgba.is_empty();
                             comp.invalidate_full_clear();
-                            toast_msg = if txt_mode { "TXT ON (AccessKit)".to_string() } else { "PIX MODE".to_string() };
+                            toast_msg = if txt_mode { "TXT ON".to_string() } else { "PIX MODE".to_string() };
                             bar_dirty = true;
                         }
                         'i' => {
@@ -896,6 +913,20 @@ fn main() {
                 Duration::from_millis(140)
             };
 
+            let blink_now = (fps_timer.elapsed().as_millis() / 500) % 2 == 0;
+            let cur_a11y_ver = if txt_mode {
+                engine.a11y.lock().map(|a| a.version).unwrap_or(0)
+            } else {
+                0
+            };
+            if txt_mode
+                && !last_rgba.is_empty()
+                && (cur_a11y_ver != last_a11y_version
+                    || (ui_mode == UiMode::Input && blink_now != last_blink))
+            {
+                need_redraw_cached = true;
+            }
+
             if frame_ready.load(Ordering::SeqCst) && last_render_flush.elapsed() >= min_interval {
                 frame_ready.store(false, Ordering::SeqCst);
                 last_render_flush = Instant::now();
@@ -904,6 +935,7 @@ fn main() {
                     let h = fast_frame_hash(&rgba, iw, ih);
                     if force_next_draw || h != last_frame_hash || last_rgba.is_empty() {
                         force_next_draw = false;
+                        need_redraw_cached = false;
                         last_frame_hash = h;
                         last_img_w = iw;
                         last_img_h = ih;
@@ -911,11 +943,41 @@ fn main() {
                         comp.draw_rgba_octant(&last_rgba, last_img_w, last_img_h, bar_rows);
                         if txt_mode {
                             if let Ok(a11y) = engine.a11y.lock() {
-                                let spans = a11y.build_spans(view_size, cols, view_rows, bar_rows);
+                                let spans = a11y.build_spans(
+                                    view_size,
+                                    cols,
+                                    view_rows,
+                                    bar_rows,
+                                    blink_now,
+                                );
+                                last_a11y_version = a11y.version;
+                                last_a11y_spans = spans.len();
+                                last_blink = blink_now;
                                 comp.overlay_text(&spans);
+                                bar_dirty = true;
                             }
                         }
                         frame_count += 1;
+                        should_flush = true;
+                    } else if need_redraw_cached && !last_rgba.is_empty() {
+                        need_redraw_cached = false;
+                        comp.restore_base_cells();
+                        if txt_mode {
+                            if let Ok(a11y) = engine.a11y.lock() {
+                                let spans = a11y.build_spans(
+                                    view_size,
+                                    cols,
+                                    view_rows,
+                                    bar_rows,
+                                    blink_now,
+                                );
+                                last_a11y_version = a11y.version;
+                                last_a11y_spans = spans.len();
+                                last_blink = blink_now;
+                                comp.overlay_text(&spans);
+                                bar_dirty = true;
+                            }
+                        }
                         should_flush = true;
                     }
                 } else {
@@ -926,8 +988,13 @@ fn main() {
                 comp.restore_base_cells();
                 if txt_mode {
                     if let Ok(a11y) = engine.a11y.lock() {
-                        let spans = a11y.build_spans(view_size, cols, view_rows, bar_rows);
+                        let spans =
+                            a11y.build_spans(view_size, cols, view_rows, bar_rows, blink_now);
+                        last_a11y_version = a11y.version;
+                        last_a11y_spans = spans.len();
+                        last_blink = blink_now;
                         comp.overlay_text(&spans);
+                        bar_dirty = true;
                     }
                 }
                 should_flush = true;
@@ -963,7 +1030,15 @@ fn main() {
             let tab_tag = format!("T{}/{}", engine.active + 1, engine.len());
             let wasm_tag = if wasm_srv.is_running() { "WASM" } else { "OFF" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
-            let mode_tag = if txt_mode { "V72-TXT" } else { "V72-PIX" };
+            let mode_tag = if txt_mode {
+                if last_a11y_spans > 0 {
+                    format!("V72-TXT({})", last_a11y_spans)
+                } else {
+                    "V72-TXT(...)".to_string()
+                }
+            } else {
+                "V72-PIX".to_string()
+            };
             let z = engine.active_tab().zoom;
             let z_tag = if z != 100 {
                 format!("|{}%", z)

@@ -20,6 +20,34 @@ impl Default for Cell {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpanKind {
+    Normal,
+    Link,
+    Heading,
+    Input,
+}
+
+impl SpanKind {
+    pub fn to_tag(self) -> usize {
+        match self {
+            SpanKind::Normal => 0,
+            SpanKind::Link => 1,
+            SpanKind::Heading => 2,
+            SpanKind::Input => 3,
+        }
+    }
+
+    pub fn from_tag(tag: Option<usize>) -> Self {
+        match tag {
+            Some(1) => SpanKind::Link,
+            Some(2) => SpanKind::Heading,
+            Some(3) => SpanKind::Input,
+            _ => SpanKind::Normal,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TextSpan {
     pub col: usize,
@@ -27,8 +55,7 @@ pub struct TextSpan {
     pub clear_c0: usize,
     pub clear_c1: usize,
     pub max_cols: usize,
-    pub text: String,
-    pub fg: Option<(u8, u8, u8)>,
+    pub chars: Vec<(char, SpanKind)>,
 }
 
 pub struct HybridCompositor {
@@ -123,7 +150,8 @@ impl HybridCompositor {
     }
 
     /// Cleanly clears underlying pixelated text inside each AccessKit text box using its local
-    /// background color, then overlays crisp native terminal text (Persian/English) without touching photos/videos!
+    /// majority background color, then overlays crisp native terminal text (Persian/English)
+    /// with per-character Link/Heading/Input coloring without touching photos/videos!
     pub fn overlay_text(&mut self, spans: &[TextSpan]) {
         for span in spans {
             if span.row >= self.rows || span.col >= self.cols {
@@ -135,39 +163,63 @@ impl HybridCompositor {
                 continue;
             }
 
-            // Sample local background color from the left/right edges of the text box
-            let sample_bg = self.back[span.row * self.cols + c0].bg;
-            let lum_bg = (sample_bg.0 as i32 * 3 + sample_bg.1 as i32 * 6 + sample_bg.2 as i32) / 10;
-            let mut fg = span.fg.unwrap_or_else(|| {
-                if lum_bg < 128 { (242, 245, 250) } else { (18, 20, 26) }
-            });
-            let lum_fg = (fg.0 as i32 * 3 + fg.1 as i32 * 6 + fg.2 as i32) / 10;
-            if (lum_fg - lum_bg).abs() < 85 {
-                fg = if lum_bg < 128 { (245, 247, 252) } else { (18, 20, 26) };
+            // Pick majority background color across c0..c1 so a thin 1-cell border never darkens a white box
+            let mut sample_bg = self.back[span.row * self.cols + c0].bg;
+            let mut best_count = 0usize;
+            for c in c0..c1 {
+                let cand = self.back[span.row * self.cols + c].bg;
+                let mut cnt = 0usize;
+                for k in c0..c1 {
+                    let other = self.back[span.row * self.cols + k].bg;
+                    if cand.0.abs_diff(other.0) <= 18
+                        && cand.1.abs_diff(other.1) <= 18
+                        && cand.2.abs_diff(other.2) <= 18
+                    {
+                        cnt += 1;
+                    }
+                }
+                if cnt > best_count {
+                    best_count = cnt;
+                    sample_bg = cand;
+                }
             }
+
+            let lum_bg = (sample_bg.0 as i32 * 3 + sample_bg.1 as i32 * 6 + sample_bg.2 as i32) / 10;
+            let base_fg = if lum_bg < 128 { (245, 247, 252) } else { (18, 20, 26) };
 
             // 1. Clear underlying pixelated text cleanly to solid background
             for c in c0..c1 {
                 self.back[span.row * self.cols + c] = Cell {
                     ch: ' ',
-                    fg,
+                    fg: base_fg,
                     bg: sample_bg,
                     rtl_guard: false,
                 };
             }
 
-            // 2. Draw crisp terminal glyphs with Termux BiDi-guard for RTL
-            let has_rtl = span.text.chars().any(crate::bidi::is_rtl_char);
+            // 2. Draw crisp terminal glyphs with Termux BiDi-guard for RTL and per-character styling
+            let has_rtl = span.chars.iter().any(|&(ch, _)| crate::bidi::is_rtl_char(ch));
             let limit = (span.col + span.max_cols).min(self.cols);
             let mut c = span.col;
-            for ch in span.text.chars() {
+            for &(ch, kind) in &span.chars {
                 if c >= limit || ch == '\n' || ch == '\r' {
                     break;
                 }
                 if ch.is_control() {
                     continue;
                 }
-                let mut cell_fg = fg;
+                let mut cell_fg = match kind {
+                    SpanKind::Link => {
+                        if lum_bg < 128 { (115, 185, 255) } else { (16, 72, 185) }
+                    }
+                    SpanKind::Heading => {
+                        if lum_bg < 128 { (255, 245, 205) } else { (8, 10, 16) }
+                    }
+                    SpanKind::Input => {
+                        if lum_bg < 128 { (165, 245, 190) } else { (12, 95, 45) }
+                    }
+                    SpanKind::Normal => base_fg,
+                };
                 if has_rtl {
                     cell_fg.2 = (cell_fg.2 & !1) | ((c & 1) as u8);
                 }
