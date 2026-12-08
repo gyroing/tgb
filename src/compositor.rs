@@ -48,6 +48,14 @@ impl SpanKind {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct MediaRect {
+    pub c0: usize,
+    pub r0: usize,
+    pub c1: usize,
+    pub r1: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct TextSpan {
     pub col: usize,
@@ -220,6 +228,123 @@ impl HybridCompositor {
                     cell_fg.2 = (cell_fg.2 & !1) | ((c & 1) as u8);
                 }
                 self.back[span.row * self.cols + c] = Cell {
+                    ch,
+                    fg: cell_fg,
+                    bg: sample_bg,
+                    rtl_guard: has_rtl,
+                };
+                c += 1;
+            }
+        }
+    }
+
+    /// Clean TXT mode renderer: fills the viewport with the page's dominant background
+    /// color (ZERO rendered text pixels anywhere), copies ONLY `media_rects` from the
+    /// Octant buffer (`base_cells`), and then draws all `TextSpan`s cleanly on top.
+    pub fn draw_txt_mode_clean(
+        &mut self,
+        row_offset: usize,
+        media_rects: &[MediaRect],
+        spans: &[TextSpan],
+    ) {
+        let cols = self.cols;
+        let rows = self.rows;
+        if cols == 0 || row_offset >= rows {
+            return;
+        }
+
+        // Sample dominant background color from `base_cells`
+        let mut sample_bg = (245u8, 247u8, 250u8);
+        let step_r = ((rows - row_offset) / 10).max(1);
+        let step_c = (cols / 10).max(1);
+        let mut samples: Vec<(u8, u8, u8)> = Vec::new();
+        let mut r = row_offset;
+        while r < rows {
+            let mut c = 0;
+            while c < cols {
+                samples.push(self.base_cells[r * cols + c].bg);
+                c += step_c;
+            }
+            r += step_r;
+        }
+        let mut best_cnt = 0usize;
+        for &cand in &samples {
+            let mut cnt = 0usize;
+            for &other in &samples {
+                if cand.0.abs_diff(other.0) <= 20
+                    && cand.1.abs_diff(other.1) <= 20
+                    && cand.2.abs_diff(other.2) <= 20
+                {
+                    cnt += 1;
+                }
+            }
+            if cnt > best_cnt {
+                best_cnt = cnt;
+                sample_bg = cand;
+            }
+        }
+
+        let lum_bg = (sample_bg.0 as i32 * 3 + sample_bg.1 as i32 * 6 + sample_bg.2 as i32) / 10;
+        let base_fg = if lum_bg < 128 { (245, 247, 252) } else { (18, 20, 26) };
+
+        // 1. Fill entire viewport with clean background (eliminates 100% of rendered text)
+        for row in row_offset..rows {
+            for col in 0..cols {
+                self.back[row * cols + col] = Cell {
+                    ch: ' ',
+                    fg: base_fg,
+                    bg: sample_bg,
+                    rtl_guard: false,
+                };
+            }
+        }
+
+        // 2. Copy ONLY non-text media rectangles (images, videos, canvas, SVG) from Octant buffer
+        for m in media_rects {
+            let r0 = m.r0.max(row_offset).min(rows);
+            let r1 = m.r1.min(rows);
+            let c0 = m.c0.min(cols);
+            let c1 = m.c1.min(cols);
+            for row in r0..r1 {
+                for col in c0..c1 {
+                    let idx = row * cols + col;
+                    self.back[idx] = self.base_cells[idx];
+                }
+            }
+        }
+
+        // 3. Draw crisp text spans on the clean background
+        for span in spans {
+            if span.row >= rows || span.col >= cols || span.chars.is_empty() {
+                continue;
+            }
+            let c1 = span.clear_c1.min(cols);
+            let has_rtl = span.chars.iter().any(|&(ch, _)| crate::bidi::is_rtl_char(ch));
+            let limit = (span.col + span.max_cols).min(c1).min(cols);
+            let mut c = span.col.min(limit);
+            for &(ch, kind) in &span.chars {
+                if c >= limit || ch == '\n' || ch == '\r' {
+                    break;
+                }
+                if ch.is_control() {
+                    continue;
+                }
+                let mut cell_fg = match kind {
+                    SpanKind::Link => {
+                        if lum_bg < 128 { (115, 185, 255) } else { (16, 72, 185) }
+                    }
+                    SpanKind::Heading => {
+                        if lum_bg < 128 { (255, 245, 205) } else { (8, 10, 16) }
+                    }
+                    SpanKind::Input => {
+                        if lum_bg < 128 { (165, 245, 190) } else { (12, 95, 45) }
+                    }
+                    SpanKind::Normal => base_fg,
+                };
+                if has_rtl {
+                    cell_fg.2 = (cell_fg.2 & !1) | ((c & 1) as u8);
+                }
+                self.back[span.row * cols + c] = Cell {
                     ch,
                     fg: cell_fg,
                     bg: sample_bg,

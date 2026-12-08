@@ -111,6 +111,7 @@ fn main() {
     prefs.accessibility_enabled = true;
     let servo = ServoBuilder::default().preferences(prefs).build();
     let mut engine = BrowserEngine::new(&servo, &initial_url, view_size, Arc::clone(&frame_ready));
+    engine.set_accessibility_active(true);
 
     let mut store = ProfileStore::load();
     store.record_history(&initial_url);
@@ -823,17 +824,11 @@ fn main() {
                     UiMode::Nav => match raw_ch {
                         't' | 'v' | 'V' => {
                             txt_mode = !txt_mode;
+                            engine.set_accessibility_active(true);
                             if txt_mode {
-                                if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
-                                engine.set_accessibility_active(false);
-                                engine.set_accessibility_active(true);
                                 engine.active_tab().webview.paint();
-                            } else {
-                                engine.set_accessibility_active(false);
                             }
                             last_a11y_version = u64::MAX;
-                            last_a11y_spans = 0;
-                            last_frame_hash = 0;
                             force_next_draw = true;
                             need_redraw_cached = !last_rgba.is_empty();
                             comp.invalidate_full_clear();
@@ -972,7 +967,7 @@ fn main() {
                         comp.draw_rgba_octant(&last_rgba, last_img_w, last_img_h, bar_rows);
                         if txt_mode {
                             if let Ok(a11y) = engine.a11y.lock() {
-                                let spans = a11y.build_spans(
+                                let (spans, media_rects) = a11y.build_layout(
                                     view_size,
                                     cols,
                                     view_rows,
@@ -982,7 +977,7 @@ fn main() {
                                 last_a11y_version = a11y.version;
                                 last_a11y_spans = spans.len();
                                 last_blink = blink_now;
-                                comp.overlay_text(&spans);
+                                comp.draw_txt_mode_clean(bar_rows, &media_rects, &spans);
                                 bar_dirty = true;
                             }
                         }
@@ -993,7 +988,7 @@ fn main() {
                         comp.restore_base_cells();
                         if txt_mode {
                             if let Ok(a11y) = engine.a11y.lock() {
-                                let spans = a11y.build_spans(
+                                let (spans, media_rects) = a11y.build_layout(
                                     view_size,
                                     cols,
                                     view_rows,
@@ -1003,7 +998,7 @@ fn main() {
                                 last_a11y_version = a11y.version;
                                 last_a11y_spans = spans.len();
                                 last_blink = blink_now;
-                                comp.overlay_text(&spans);
+                                comp.draw_txt_mode_clean(bar_rows, &media_rects, &spans);
                                 bar_dirty = true;
                             }
                         }
@@ -1017,12 +1012,12 @@ fn main() {
                 comp.restore_base_cells();
                 if txt_mode {
                     if let Ok(a11y) = engine.a11y.lock() {
-                        let spans =
-                            a11y.build_spans(view_size, cols, view_rows, bar_rows, blink_now);
+                        let (spans, media_rects) =
+                            a11y.build_layout(view_size, cols, view_rows, bar_rows, blink_now);
                         last_a11y_version = a11y.version;
                         last_a11y_spans = spans.len();
                         last_blink = blink_now;
-                        comp.overlay_text(&spans);
+                        comp.draw_txt_mode_clean(bar_rows, &media_rects, &spans);
                         bar_dirty = true;
                     }
                 }

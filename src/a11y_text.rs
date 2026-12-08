@@ -1,23 +1,15 @@
-//! 100% Native Servo AccessKit Text Layout Engine (ZERO JavaScript!)
-//! - Maps each visible AccessKit text/input node onto the terminal grid using normalized
-//!   viewport coordinates (`b.x0 / vw`, `b.y0 / vh`) so scrolling and layout changes stay aligned
-//! - Prunes unreachable nodes on every update so old/scrolled-out nodes never leave stale text
-//! - Shapes Persian/Arabic & mixed BiDi text cleanly while protecting non-text media elements
+//! 100% Native Servo AccessKit Text & Media Layout Engine (ZERO JavaScript!)
+//! - Resolves AccessKit `transform()` + `scroll_x()` / `scroll_y()` offsets down the tree
+//!   so scrolled text stays aligned with its exact viewport position
+//! - Returns both `TextSpan`s and `MediaRect`s so `TXT` mode never renders pixel-text underneath
+//! - Shapes Persian/Arabic & mixed BiDi text cleanly while protecting media elements
 
 use std::collections::{HashMap, HashSet};
 use dpi::PhysicalSize;
 use servo::accesskit::{Node, NodeId, Rect, TreeUpdate};
 
 use crate::bidi;
-use crate::compositor::{SpanKind, TextSpan};
-
-#[derive(Clone, Copy, Debug)]
-struct GridRect {
-    c0: usize,
-    r0: usize,
-    c1: usize,
-    r1: usize,
-}
+use crate::compositor::{MediaRect, SpanKind, TextSpan};
 
 #[derive(Clone, Debug)]
 struct TextBox {
@@ -97,23 +89,23 @@ impl A11yStore {
         is_input_role(&format!("{:?}", node.role()).to_ascii_lowercase())
     }
 
-    pub fn build_spans(
+    pub fn build_layout(
         &self,
         vp: PhysicalSize<u32>,
         cols: usize,
         view_rows: usize,
         row_offset: usize,
         blink_on: bool,
-    ) -> Vec<TextSpan> {
+    ) -> (Vec<TextSpan>, Vec<MediaRect>) {
         if self.nodes.is_empty() || cols < 4 || view_rows == 0 || vp.width == 0 || vp.height == 0 {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
 
         let vw = vp.width as f64;
         let vh = vp.height as f64;
         let total_rows = row_offset + view_rows;
 
-        let mut media_rects: Vec<GridRect> = Vec::new();
+        let mut media_rects: Vec<MediaRect> = Vec::new();
         let mut boxes: Vec<TextBox> = Vec::new();
         let mut visited: HashSet<NodeId> = HashSet::with_capacity(self.nodes.len());
 
@@ -122,6 +114,8 @@ impl A11yStore {
                 self.collect_nodes(
                     root_id,
                     None,
+                    0.0,
+                    0.0,
                     SpanKind::Normal,
                     vw,
                     vh,
@@ -240,7 +234,7 @@ impl A11yStore {
             }
         }
 
-        spans
+        (spans, media_rects)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -248,6 +242,8 @@ impl A11yStore {
         &self,
         id: NodeId,
         inherited_bounds: Option<Rect>,
+        offset_x: f64,
+        offset_y: f64,
         inherited_kind: SpanKind,
         vw: f64,
         vh: f64,
@@ -257,7 +253,7 @@ impl A11yStore {
         total_rows: usize,
         blink_on: bool,
         visited: &mut HashSet<NodeId>,
-        media_rects: &mut Vec<GridRect>,
+        media_rects: &mut Vec<MediaRect>,
         boxes: &mut Vec<TextBox>,
     ) -> bool {
         if !visited.insert(id) {
@@ -271,7 +267,25 @@ impl A11yStore {
             return false;
         }
 
-        let bounds = node.bounds().or(inherited_bounds);
+        let (tx, ty) = node
+            .transform()
+            .map(|t| {
+                let c = t.as_coeffs();
+                (c[4], c[5])
+            })
+            .unwrap_or((0.0, 0.0));
+        let cur_ox = offset_x + tx;
+        let cur_oy = offset_y + ty;
+
+        let bounds = node
+            .bounds()
+            .map(|b| Rect {
+                x0: b.x0 + cur_ox,
+                y0: b.y0 + cur_oy,
+                x1: b.x1 + cur_ox,
+                y1: b.y1 + cur_oy,
+            })
+            .or(inherited_bounds);
 
         if is_media_role(&role) {
             if let Some(b) = bounds {
@@ -325,11 +339,16 @@ impl A11yStore {
             return false;
         }
 
+        let child_ox = cur_ox - node.scroll_x().unwrap_or(0.0);
+        let child_oy = cur_oy - node.scroll_y().unwrap_or(0.0);
+
         let mut rendered_child = false;
         for &cid in node.children() {
             if self.collect_nodes(
                 cid,
                 bounds,
+                child_ox,
+                child_oy,
                 kind,
                 vw,
                 vh,
@@ -426,7 +445,7 @@ fn rect_to_grid(
     view_rows: usize,
     row_offset: usize,
     total_rows: usize,
-) -> Option<GridRect> {
+) -> Option<MediaRect> {
     let c0 = coord_to_grid(b.x0, vw, cols).min(cols.saturating_sub(1));
     let c1 = coord_to_grid_ceil(b.x1, vw, cols).max(c0 + 1).min(cols);
     let r0 = (row_offset + coord_to_grid(b.y0, vh, view_rows)).min(total_rows.saturating_sub(1));
@@ -434,7 +453,7 @@ fn rect_to_grid(
         .max(r0 + 1)
         .min(total_rows);
     if c1 > c0 && r1 > r0 {
-        Some(GridRect { c0, r0, c1, r1 })
+        Some(MediaRect { c0, r0, c1, r1 })
     } else {
         None
     }
