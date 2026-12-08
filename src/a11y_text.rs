@@ -1,6 +1,8 @@
 //! 100% Native Servo AccessKit Text Layout Engine (ZERO JavaScript!)
-//! Places every text element strictly inside its own layout bounds `[c0..c1)` and `[r0..r1)`
-//! with word-wrapping and Persian/English BiDi shaping, while keeping non-text media intact.
+//! - Maps each visible AccessKit text/input node onto the terminal grid using normalized
+//!   viewport coordinates (`b.x0 / vw`, `b.y0 / vh`) so scrolling and layout changes stay aligned
+//! - Prunes unreachable nodes on every update so old/scrolled-out nodes never leave stale text
+//! - Shapes Persian/Arabic & mixed BiDi text cleanly while protecting non-text media elements
 
 use std::collections::{HashMap, HashSet};
 use dpi::PhysicalSize;
@@ -211,8 +213,6 @@ impl A11yStore {
                         seg_c0
                     };
 
-                    // Clear the full segment `[seg_c0..seg_c1)` on this row so no underlying
-                    // rendered text pixels bleed through or stay duplicated.
                     for c in seg_c0..seg_c1 {
                         text_busy[cur_row * cols + c] = true;
                     }

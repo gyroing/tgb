@@ -149,8 +149,8 @@ impl HybridCompositor {
         }
     }
 
-    /// Clears `[clear_c0..clear_c1)` on `span.row` to local background color so no
-    /// rendered text pixels remain duplicated underneath, then writes the shaped text glyphs.
+    /// Clears `[clear_c0..clear_c1)` on `span.row` using the local majority background
+    /// color so underlying rendered text pixels are wiped cleanly, then draws the text glyphs.
     pub fn overlay_text(&mut self, spans: &[TextSpan]) {
         for span in spans {
             if span.row >= self.rows || span.col >= self.cols || span.chars.is_empty() {
@@ -162,7 +162,26 @@ impl HybridCompositor {
                 continue;
             }
 
-            let sample_bg = self.back[span.row * self.cols + c0].bg;
+            let mut sample_bg = self.back[span.row * self.cols + c0].bg;
+            let mut best_count = 0usize;
+            for c in c0..c1 {
+                let cand = self.back[span.row * self.cols + c].bg;
+                let mut cnt = 0usize;
+                for k in c0..c1 {
+                    let other = self.back[span.row * self.cols + k].bg;
+                    if cand.0.abs_diff(other.0) <= 18
+                        && cand.1.abs_diff(other.1) <= 18
+                        && cand.2.abs_diff(other.2) <= 18
+                    {
+                        cnt += 1;
+                    }
+                }
+                if cnt > best_count {
+                    best_count = cnt;
+                    sample_bg = cand;
+                }
+            }
+
             let lum_bg = (sample_bg.0 as i32 * 3 + sample_bg.1 as i32 * 6 + sample_bg.2 as i32) / 10;
             let base_fg = if lum_bg < 128 { (245, 247, 252) } else { (18, 20, 26) };
 

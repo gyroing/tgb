@@ -417,6 +417,10 @@ fn main() {
                 }
                 TermEvent::NavBack => {
                     if engine.go_back() {
+                    if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                    last_a11y_version = u64::MAX;
+                    last_a11y_spans = 0;
+                    if txt_mode { engine.set_accessibility_active(true); }
                         toast_msg = "BACK".to_string();
                     } else {
                         toast_msg = "NO BACK".to_string();
@@ -427,6 +431,10 @@ fn main() {
                 }
                 TermEvent::NavForward => {
                     if engine.go_forward() {
+                    if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                    last_a11y_version = u64::MAX;
+                    last_a11y_spans = 0;
+                    if txt_mode { engine.set_accessibility_active(true); }
                         toast_msg = "FWD".to_string();
                     } else {
                         toast_msg = "NO FWD".to_string();
@@ -437,6 +445,10 @@ fn main() {
                 }
                 TermEvent::NavReload => {
                     engine.reload_active();
+                    if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                    last_a11y_version = u64::MAX;
+                    last_a11y_spans = 0;
+                    if txt_mode { engine.set_accessibility_active(true); }
                     toast_msg = "RELOAD".to_string();
                     last_frame_hash = 0;
                     force_next_draw = true;
@@ -613,6 +625,9 @@ fn main() {
                     }
                 },
                 TermEvent::Scroll(dy) => {
+                    if txt_mode && !last_rgba.is_empty() {
+                        need_redraw_cached = true;
+                    }
                     if ui_mode != UiMode::VideoPlayer {
                         engine.send_wheel_scroll(last_cursor_px.0, last_cursor_px.1, 0.0, dy as f64);
                     }
@@ -719,7 +734,13 @@ fn main() {
                         if target.starts_with("mailto:") || target.starts_with("tel:") {
                             toast_msg = format!("LINK: {}", target);
                         } else if !target.is_empty() {
+                            if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                            last_a11y_version = u64::MAX;
+                            last_a11y_spans = 0;
                             engine.navigate_active(&target);
+                            if txt_mode {
+                                engine.set_accessibility_active(true);
+                            }
                             store.record_history(&target);
                             last_frame_hash = 0;
                             force_next_draw = true;
@@ -802,9 +823,13 @@ fn main() {
                     UiMode::Nav => match raw_ch {
                         't' | 'v' | 'V' => {
                             txt_mode = !txt_mode;
-                            engine.set_accessibility_active(txt_mode);
                             if txt_mode {
+                                if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                                engine.set_accessibility_active(false);
+                                engine.set_accessibility_active(true);
                                 engine.active_tab().webview.paint();
+                            } else {
+                                engine.set_accessibility_active(false);
                             }
                             last_a11y_version = u64::MAX;
                             last_a11y_spans = 0;
