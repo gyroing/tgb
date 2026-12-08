@@ -1,10 +1,6 @@
 //! 100% Native Servo AccessKit Text Layout Engine (ZERO JavaScript!)
-//! - Traverses the live `servo::accesskit::TreeUpdate` tree from `root`
-//! - Prunes stale/detached nodes on every update so old pages never leave ghost text
-//! - Filters out large non-text container/banner/layout boxes (`div`/`span`/wrapper divs) so
-//!   only genuine text runs, headings, links, buttons, and form inputs become crisp terminal text
-//! - Places every text line at its exact layout row & column without shifting or wrapping across
-//!   unrelated news cards/banners, and protects images/videos/canvases from text overlap
+//! Places every text element strictly inside its own layout bounds `[c0..c1)` and `[r0..r1)`
+//! with word-wrapping and Persian/English BiDi shaping, while keeping non-text media intact.
 
 use std::collections::{HashMap, HashSet};
 use dpi::PhysicalSize;
@@ -22,20 +18,15 @@ struct GridRect {
 }
 
 #[derive(Clone, Debug)]
-struct StyledPiece {
-    text: String,
-    kind: SpanKind,
-}
-
-#[derive(Clone, Debug)]
-struct A11yBlock {
+struct TextBox {
     c0: usize,
     c1: usize,
     r0: usize,
     r1: usize,
+    kind: SpanKind,
     is_input: bool,
     is_focused: bool,
-    pieces: Vec<StyledPiece>,
+    text: String,
 }
 
 #[derive(Default)]
@@ -101,10 +92,9 @@ impl A11yStore {
         let Some(node) = self.nodes.get(&fid) else {
             return false;
         };
-        is_text_input_role(&format!("{:?}", node.role()).to_ascii_lowercase())
+        is_input_role(&format!("{:?}", node.role()).to_ascii_lowercase())
     }
 
-    /// Extracts crisp terminal text spans + clear-boxes from genuine text/control nodes only.
     pub fn build_spans(
         &self,
         vp: PhysicalSize<u32>,
@@ -117,103 +107,75 @@ impl A11yStore {
             return Vec::new();
         }
 
+        let vw = vp.width as f64;
+        let vh = vp.height as f64;
         let total_rows = row_offset + view_rows;
 
-        let mut obstacles: Vec<GridRect> = Vec::new();
-        let mut blocks: Vec<A11yBlock> = Vec::new();
+        let mut media_rects: Vec<GridRect> = Vec::new();
+        let mut boxes: Vec<TextBox> = Vec::new();
         let mut visited: HashSet<NodeId> = HashSet::with_capacity(self.nodes.len());
 
         if let Some(root_id) = self.root {
             if self.nodes.contains_key(&root_id) {
-                self.collect_from_tree(
+                self.collect_nodes(
                     root_id,
                     None,
                     SpanKind::Normal,
-                    vp,
+                    vw,
+                    vh,
                     cols,
                     view_rows,
                     row_offset,
+                    total_rows,
                     blink_on,
                     &mut visited,
-                    &mut obstacles,
-                    &mut blocks,
+                    &mut media_rects,
+                    &mut boxes,
                 );
             }
         }
 
-        if blocks.is_empty() && obstacles.is_empty() {
-            for &id in self.nodes.keys() {
-                if !visited.contains(&id) {
-                    self.collect_from_tree(
-                        id,
-                        None,
-                        SpanKind::Normal,
-                        vp,
-                        cols,
-                        view_rows,
-                        row_offset,
-                        blink_on,
-                        &mut visited,
-                        &mut obstacles,
-                        &mut blocks,
-                    );
+        boxes.sort_by(|a, b| a.r0.cmp(&b.r0).then_with(|| a.c0.cmp(&b.c0)));
+
+        let mut media_busy = vec![false; total_rows * cols];
+        for m in &media_rects {
+            for r in m.r0..m.r1.min(total_rows) {
+                for c in m.c0..m.c1.min(cols) {
+                    media_busy[r * cols + c] = true;
                 }
             }
         }
 
-        // Reading order: top-to-bottom; for RTL rows, right-to-left (`c1` descending)
-        blocks.sort_by(|a, b| a.r0.cmp(&b.r0).then_with(|| a.c0.cmp(&b.c0)));
-
-        let mut img_busy = vec![false; total_rows * cols];
-        for obs in &obstacles {
-            for r in obs.r0..obs.r1.min(total_rows) {
-                for c in obs.c0..obs.c1.min(cols) {
-                    img_busy[r * cols + c] = true;
-                }
-            }
-        }
         let mut text_busy = vec![false; total_rows * cols];
         let mut spans: Vec<TextSpan> = Vec::new();
 
-        for blk in blocks {
-            if blk.r0 >= total_rows || blk.c1 <= blk.c0 {
+        for bx in boxes {
+            if bx.r0 >= total_rows || bx.c1 <= bx.c0 {
+                continue;
+            }
+            let cleaned: String = bx
+                .text
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            let words: Vec<&str> = cleaned.split_whitespace().collect();
+            if words.is_empty() && !bx.is_input {
                 continue;
             }
 
-            let mut words: Vec<(String, SpanKind)> = Vec::new();
-            let mut full_plain = String::new();
-            for p in &blk.pieces {
-                let cleaned: String = p
-                    .text
-                    .chars()
-                    .map(|ch| if ch.is_control() { ' ' } else { ch })
-                    .collect();
-                for w in cleaned.split_whitespace() {
-                    if !full_plain.is_empty() {
-                        full_plain.push(' ');
-                    }
-                    full_plain.push_str(w);
-                    words.push((w.to_string(), p.kind));
-                }
-            }
-
-            if words.is_empty() && !blk.is_input {
-                continue;
-            }
-
-            let base_rtl = full_plain
+            let base_rtl = cleaned
                 .chars()
                 .find(|ch| bidi::is_rtl_char(*ch) || ch.is_ascii_alphabetic())
                 .map(bidi::is_rtl_char)
                 .unwrap_or(false);
 
+            let row_end = bx.r1.min(total_rows);
+            let mut cur_row = bx.r0;
             let mut w_idx = 0usize;
-            let mut cur_row = blk.r0;
-            let row_end = blk.r1.min(total_rows);
 
             while cur_row < row_end {
                 let Some((seg_c0, seg_c1)) =
-                    widest_free_segment(&img_busy, &text_busy, cols, cur_row, blk.c0, blk.c1)
+                    widest_free_segment(&media_busy, &text_busy, cols, cur_row, bx.c0, bx.c1)
                 else {
                     cur_row += 1;
                     continue;
@@ -224,35 +186,43 @@ impl A11yStore {
                     continue;
                 }
 
-                let tagged_line: Vec<(char, Option<usize>)> = if words.is_empty() {
-                    if blk.is_focused {
-                        let cursor_ch = if blink_on { '█' } else { '▏' };
-                        vec![(cursor_ch, Some(SpanKind::Input.to_tag()))]
+                let line_logical = if words.is_empty() {
+                    if bx.is_focused {
+                        if blink_on { "█".to_string() } else { "▏".to_string() }
                     } else {
-                        Vec::new()
+                        String::new()
                     }
                 } else {
-                    let (line, next_idx) = pack_tagged_words(&words, w_idx, seg_w);
-                    w_idx = next_idx;
-                    line
+                    let (packed, next_w) = pack_words(&words, w_idx, seg_w);
+                    w_idx = next_w;
+                    packed
                 };
 
-                if !tagged_line.is_empty() {
-                    let visual_tagged = bidi::to_visual_tagged(&tagged_line, base_rtl);
-                    let vis_len = visual_tagged.len().min(seg_w);
+                if !line_logical.is_empty() {
+                    let tagged: Vec<(char, Option<usize>)> = line_logical
+                        .chars()
+                        .map(|ch| (ch, Some(bx.kind.to_tag())))
+                        .collect();
+                    let visual = bidi::to_visual_tagged(&tagged, base_rtl);
+                    let vis_len = visual.len().min(seg_w);
                     let draw_col = if base_rtl && vis_len < seg_w {
                         seg_c0 + (seg_w - vis_len)
                     } else {
                         seg_c0
                     };
+
+                    // Clear the full segment `[seg_c0..seg_c1)` on this row so no underlying
+                    // rendered text pixels bleed through or stay duplicated.
                     for c in seg_c0..seg_c1 {
                         text_busy[cur_row * cols + c] = true;
                     }
-                    let chars: Vec<(char, SpanKind)> = visual_tagged
+
+                    let chars: Vec<(char, SpanKind)> = visual
                         .into_iter()
                         .take(seg_w)
                         .map(|(ch, tag)| (ch, SpanKind::from_tag(tag)))
                         .collect();
+
                     spans.push(TextSpan {
                         col: draw_col,
                         row: cur_row,
@@ -274,19 +244,21 @@ impl A11yStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn collect_from_tree(
+    fn collect_nodes(
         &self,
         id: NodeId,
         inherited_bounds: Option<Rect>,
         inherited_kind: SpanKind,
-        vp: PhysicalSize<u32>,
+        vw: f64,
+        vh: f64,
         cols: usize,
         view_rows: usize,
         row_offset: usize,
+        total_rows: usize,
         blink_on: bool,
         visited: &mut HashSet<NodeId>,
-        obstacles: &mut Vec<GridRect>,
-        blocks: &mut Vec<A11yBlock>,
+        media_rects: &mut Vec<GridRect>,
+        boxes: &mut Vec<TextBox>,
     ) -> bool {
         if !visited.insert(id) {
             return false;
@@ -294,65 +266,57 @@ impl A11yStore {
         let Some(node) = self.nodes.get(&id) else {
             return false;
         };
-
         let role = format!("{:?}", node.role()).to_ascii_lowercase();
         if role == "inlinetextbox" {
             return false;
         }
 
-        let cur_bounds = node.bounds().or(inherited_bounds);
-        let vw = vp.width as f64;
-        let vh = vp.height as f64;
-        let total_rows = row_offset + view_rows;
+        let bounds = node.bounds().or(inherited_bounds);
 
-        // Protect images, videos, and canvases so Octant graphics stay intact
-        if role == "image" || role == "canvas" || role == "video" || role == "svgroot" {
-            if let Some(b) = cur_bounds {
-                if rect_is_visible(b, vw, vh) && (b.x1 - b.x0) >= 18.0 && (b.y1 - b.y0) >= 18.0 {
+        if is_media_role(&role) {
+            if let Some(b) = bounds {
+                if rect_is_visible(b, vw, vh) && (b.x1 - b.x0) >= 16.0 && (b.y1 - b.y0) >= 16.0 {
                     if let Some(gr) = rect_to_grid(b, vw, vh, cols, view_rows, row_offset, total_rows) {
-                        obstacles.push(gr);
+                        media_rects.push(gr);
                     }
                 }
             }
             return true;
         }
 
-        let cur_kind = if role == "link" {
+        let kind = if role == "link" {
             SpanKind::Link
         } else if role == "heading" {
             SpanKind::Heading
-        } else if is_text_input_role(&role) {
+        } else if is_input_role(&role) {
             SpanKind::Input
         } else {
             inherited_kind
         };
 
-        // Text input controls
-        if is_text_input_role(&role) {
-            if let Some(b) = cur_bounds {
+        if is_input_role(&role) {
+            if let Some(b) = bounds {
                 if rect_is_visible(b, vw, vh) {
                     if let Some(gr) = rect_to_grid(b, vw, vh, cols, view_rows, row_offset, total_rows) {
                         let is_focused = self.focus == Some(id);
-                        let raw = node
+                        let mut txt = node
                             .value()
                             .filter(|s| !s.is_empty())
                             .or_else(|| node.label())
-                            .unwrap_or("");
-                        let mut txt = raw.to_string();
+                            .unwrap_or("")
+                            .to_string();
                         if is_focused {
                             txt.push(if blink_on { '█' } else { '▏' });
                         }
-                        blocks.push(A11yBlock {
+                        boxes.push(TextBox {
                             c0: gr.c0,
                             c1: gr.c1,
                             r0: gr.r0,
-                            r1: gr.r1,
+                            r1: gr.r1.max(gr.r0 + 1),
+                            kind: SpanKind::Input,
                             is_input: true,
                             is_focused,
-                            pieces: vec![StyledPiece {
-                                text: txt,
-                                kind: SpanKind::Input,
-                            }],
+                            text: txt,
                         });
                         return true;
                     }
@@ -361,85 +325,47 @@ impl A11yStore {
             return false;
         }
 
-        // Only group inline runs inside compact text/control blocks (prevents huge `div`/`span` news cards
-        // from turning entire multi-line banners/cards into one giant text block!)
-        let box_h_px = cur_bounds.map(|b| (b.y1 - b.y0).max(0.0)).unwrap_or(0.0);
-        let is_compact_block = is_compact_text_role(&role) && box_h_px <= 96.0;
-
-        if is_compact_block && !node.children().is_empty() {
-            if let Some(b) = cur_bounds {
-                if rect_is_visible(b, vw, vh) {
-                    let mut inline_pieces: Vec<StyledPiece> = Vec::new();
-                    if self.try_collect_inline_subtree(node, cur_kind, &mut inline_pieces)
-                        && !inline_pieces.is_empty()
-                    {
-                        for &cid in node.children() {
-                            self.mark_subtree_visited(cid, visited);
-                        }
-                        if let Some(gr) =
-                            rect_to_grid(b, vw, vh, cols, view_rows, row_offset, total_rows)
-                        {
-                            blocks.push(A11yBlock {
-                                c0: gr.c0,
-                                c1: gr.c1,
-                                r0: gr.r0,
-                                r1: gr.r1,
-                                is_input: false,
-                                is_focused: false,
-                                pieces: inline_pieces,
-                            });
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Recurse into children
-        let mut any_child_rendered = false;
+        let mut rendered_child = false;
         for &cid in node.children() {
-            if self.collect_from_tree(
+            if self.collect_nodes(
                 cid,
-                cur_bounds,
-                cur_kind,
-                vp,
+                bounds,
+                kind,
+                vw,
+                vh,
                 cols,
                 view_rows,
                 row_offset,
+                total_rows,
                 blink_on,
                 visited,
-                obstacles,
-                blocks,
+                media_rects,
+                boxes,
             ) {
-                any_child_rendered = true;
+                rendered_child = true;
             }
         }
 
-        // Leaf text or genuine text/heading/link/button leaf without children:
-        // Skip generic `generic`/`div`/`span` wrapper nodes that have huge bounds or no actual text value
-        if !any_child_rendered && is_genuine_leaf_text_role(&role) && box_h_px <= 96.0 {
-            let raw = node
+        if !rendered_child && is_text_capable_role(&role) {
+            let txt = node
                 .value()
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| node.label())
-                .unwrap_or("");
-            if !raw.trim().is_empty() {
-                if let Some(b) = cur_bounds {
+                .unwrap_or("")
+                .trim();
+            if !txt.is_empty() {
+                if let Some(b) = bounds {
                     if rect_is_visible(b, vw, vh) {
-                        if let Some(gr) =
-                            rect_to_grid(b, vw, vh, cols, view_rows, row_offset, total_rows)
-                        {
-                            blocks.push(A11yBlock {
+                        if let Some(gr) = rect_to_grid(b, vw, vh, cols, view_rows, row_offset, total_rows) {
+                            boxes.push(TextBox {
                                 c0: gr.c0,
                                 c1: gr.c1,
                                 r0: gr.r0,
-                                r1: gr.r1,
+                                r1: gr.r1.max(gr.r0 + 1),
+                                kind,
                                 is_input: false,
                                 is_focused: false,
-                                pieces: vec![StyledPiece {
-                                    text: raw.trim().to_string(),
-                                    kind: cur_kind,
-                                }],
+                                text: txt.to_string(),
                             });
                             return true;
                         }
@@ -448,70 +374,15 @@ impl A11yStore {
             }
         }
 
-        any_child_rendered
-    }
-
-    fn try_collect_inline_subtree(
-        &self,
-        node: &Node,
-        cur_kind: SpanKind,
-        out: &mut Vec<StyledPiece>,
-    ) -> bool {
-        for &cid in node.children() {
-            let Some(child) = self.nodes.get(&cid) else {
-                continue;
-            };
-            let crole = format!("{:?}", child.role()).to_ascii_lowercase();
-            if crole == "inlinetextbox" {
-                continue;
-            }
-            if crole == "image"
-                || crole == "canvas"
-                || crole == "video"
-                || crole == "svgroot"
-                || is_text_input_role(&crole)
-                || !is_inline_allowed_role(&crole)
-            {
-                return false;
-            }
-            let next_kind = if crole == "link" {
-                SpanKind::Link
-            } else if crole == "heading" {
-                SpanKind::Heading
-            } else {
-                cur_kind
-            };
-            if child.children().is_empty() {
-                let raw = child
-                    .value()
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| child.label())
-                    .unwrap_or("");
-                if !raw.trim().is_empty() {
-                    out.push(StyledPiece {
-                        text: raw.trim().to_string(),
-                        kind: next_kind,
-                    });
-                }
-            } else if !self.try_collect_inline_subtree(child, next_kind, out) {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn mark_subtree_visited(&self, id: NodeId, visited: &mut HashSet<NodeId>) {
-        if visited.insert(id) {
-            if let Some(n) = self.nodes.get(&id) {
-                for &cid in n.children() {
-                    self.mark_subtree_visited(cid, visited);
-                }
-            }
-        }
+        rendered_child
     }
 }
 
-fn is_text_input_role(role: &str) -> bool {
+fn is_media_role(role: &str) -> bool {
+    matches!(role, "image" | "canvas" | "video" | "svgroot" | "graphicsdocument")
+}
+
+fn is_input_role(role: &str) -> bool {
     role.contains("textinput")
         || role.contains("searchinput")
         || role.contains("passwordinput")
@@ -519,42 +390,9 @@ fn is_text_input_role(role: &str) -> bool {
         || role.contains("urlinput")
         || role.contains("numberinput")
         || role.contains("multiline")
-        || role == "combobox"
-        || role == "spinbutton"
 }
 
-fn is_compact_text_role(role: &str) -> bool {
-    matches!(
-        role,
-        "paragraph"
-            | "heading"
-            | "listitem"
-            | "blockquote"
-            | "button"
-            | "link"
-            | "label"
-            | "caption"
-            | "code"
-            | "pre"
-    )
-}
-
-fn is_inline_allowed_role(role: &str) -> bool {
-    matches!(
-        role,
-        "textrun"
-            | "statictext"
-            | "label"
-            | "link"
-            | "heading"
-            | "button"
-            | "code"
-            | "emphasis"
-            | "strong"
-    )
-}
-
-fn is_genuine_leaf_text_role(role: &str) -> bool {
+fn is_text_capable_role(role: &str) -> bool {
     matches!(
         role,
         "textrun"
@@ -567,6 +405,12 @@ fn is_genuine_leaf_text_role(role: &str) -> bool {
             | "listitem"
             | "caption"
             | "code"
+            | "pre"
+            | "blockquote"
+            | "cell"
+            | "gridcell"
+            | "columnheader"
+            | "rowheader"
     )
 }
 
@@ -606,34 +450,26 @@ fn coord_to_grid_ceil(v: f64, max_px: f64, max_cells: usize) -> usize {
     (frac * max_cells as f64).ceil() as usize
 }
 
-fn pack_tagged_words(
-    words: &[(String, SpanKind)],
-    start: usize,
-    max_cols: usize,
-) -> (Vec<(char, Option<usize>)>, usize) {
-    let mut out: Vec<(char, Option<usize>)> = Vec::new();
+fn pack_words(words: &[&str], start: usize, max_cols: usize) -> (String, usize) {
+    let mut out = String::new();
     let mut used = 0usize;
     let mut idx = start;
     while idx < words.len() {
-        let (ref w, kind) = words[idx];
+        let w = words[idx];
         let wl = w.chars().count();
         let need = if used == 0 { wl } else { wl + 1 };
         if used + need > max_cols {
             if used == 0 {
-                for ch in w.chars().take(max_cols) {
-                    out.push((ch, Some(kind.to_tag())));
-                }
+                out.extend(w.chars().take(max_cols));
                 return (out, idx + 1);
             }
             break;
         }
         if used > 0 {
-            out.push((' ', Some(kind.to_tag())));
+            out.push(' ');
             used += 1;
         }
-        for ch in w.chars() {
-            out.push((ch, Some(kind.to_tag())));
-        }
+        out.push_str(w);
         used += wl;
         idx += 1;
     }
@@ -641,7 +477,7 @@ fn pack_tagged_words(
 }
 
 fn widest_free_segment(
-    img_busy: &[bool],
+    media_busy: &[bool],
     text_busy: &[bool],
     cols: usize,
     row: usize,
@@ -658,7 +494,7 @@ fn widest_free_segment(
     let mut cur_start: Option<usize> = None;
 
     for c in start..end {
-        let free = !img_busy[row_base + c] && !text_busy[row_base + c];
+        let free = !media_busy[row_base + c] && !text_busy[row_base + c];
         if free {
             if cur_start.is_none() {
                 cur_start = Some(c);
