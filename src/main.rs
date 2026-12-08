@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use servo::{Modifiers, MouseButton, NamedKey, ServoBuilder};
+use servo::{Modifiers, MouseButton, NamedKey, Preferences, ServoBuilder};
 
 use compositor::HybridCompositor;
 use engine::{cell_to_viewport_px, fast_frame_hash, viewport_for_term, BrowserEngine};
@@ -107,7 +107,9 @@ fn main() {
     let mut view_size = viewport_for_term(cols, view_rows, mobile_ua);
 
     let frame_ready = Arc::new(AtomicBool::new(true));
-    let servo = ServoBuilder::default().build();
+    let mut prefs = Preferences::default();
+    prefs.accessibility_enabled = true;
+    let servo = ServoBuilder::default().preferences(prefs).build();
     let mut engine = BrowserEngine::new(&servo, &initial_url, view_size, Arc::clone(&frame_ready));
 
     let mut store = ProfileStore::load();
