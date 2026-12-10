@@ -26,6 +26,7 @@ use engine::{cell_to_viewport_px, fast_frame_hash, viewport_for_term, BrowserEng
 use input::{terminal_size, InputReader, TermEvent, TermGuard};
 use keymap::{map_char, InputLang};
 use profile::{local_path_to_file_url, ProfileStore};
+use render::{RenderColorMode, RenderMode};
 use text_edit::TextBuffer;
 use video_player::TerminalVideoPlayer;
 use wasm_server::LocalWasmServer;
@@ -42,6 +43,12 @@ enum UiMode {
     ModalHistory,
     ModalBookmarks,
     ModalDownloads,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Graphics,
+    Text,
 }
 
 extern "C" fn on_signal(_: libc::c_int) {
@@ -103,7 +110,10 @@ fn main() {
     let mut bar_rows = if rows > 4 { 1 } else { 0 };
     let mut view_rows = rows.saturating_sub(bar_rows).max(1);
     let mut mobile_ua = true;
-    let mut txt_mode = false;
+    let mut view_mode = ViewMode::Graphics;
+    let mut render_mode = RenderMode::Octant;
+    let mut color_mode = RenderColorMode::Color;
+    let mut exact_mode = false;
     let mut view_size = viewport_for_term(cols, view_rows, mobile_ua);
 
     let frame_ready = Arc::new(AtomicBool::new(true));
@@ -145,7 +155,7 @@ fn main() {
     let mut force_next_draw = true;
     let mut need_redraw_cached = false;
     let mut pending_resize_rebuild_at: Option<Instant> = None;
-    let mut cursor_check_at: Option<Instant> = None;
+    let mut focus_check_at: Option<Instant> = None;
     let mut active_input_until = Instant::now() + Duration::from_secs(3);
 
     let mut last_meta_poll = Instant::now();
@@ -157,7 +167,7 @@ fn main() {
     let mut bar_dirty = true;
 
     while !QUIT.load(Ordering::SeqCst) {
-        // 1. Dynamic Resize Detection (Termux keyboard hide/show, font pinch-zoom, rotation, PC resize)
+        // 1. Dynamic Resize Detection
         let winch_hit = RESIZED.swap(false, Ordering::SeqCst);
         let (new_cols, new_rows) = terminal_size();
         if (winch_hit || new_cols != cols || new_rows != rows) && new_cols >= 4 && new_rows >= 2 {
@@ -175,6 +185,7 @@ fn main() {
                 last_img_w = 0;
                 last_img_h = 0;
                 last_frame_hash = 0;
+                last_a11y_version = u64::MAX;
                 force_next_draw = true;
                 need_redraw_cached = false;
 
@@ -207,6 +218,7 @@ fn main() {
                 }
                 last_rgba.clear();
                 last_frame_hash = 0;
+                last_a11y_version = u64::MAX;
                 force_next_draw = true;
                 comp.invalidate_full_clear();
                 engine.rebuild_surface_for_size(&servo, view_size);
@@ -216,7 +228,7 @@ fn main() {
             }
         }
 
-        // 2. Native Servo URL & Title sync (ZERO JS!)
+        // 2. Native Servo URL & Title sync
         if ui_mode != UiMode::VideoPlayer && last_meta_poll.elapsed() >= Duration::from_millis(300) {
             last_meta_poll = Instant::now();
             if let Some(new_url) = engine.sync_native_metadata() {
@@ -228,12 +240,17 @@ fn main() {
             }
         }
 
-        // Check native Servo cursor after click to auto-enter Input mode when a text box is clicked
-        if let Some(t) = cursor_check_at {
+        // ONLY auto-enter Input mode if an ACTUAL text input element has AccessKit focus
+        // (NEVER use cursor_is_text(), which falsely triggers on normal webpage paragraphs!)
+        if let Some(t) = focus_check_at {
             if Instant::now() >= t {
-                cursor_check_at = None;
-                let a11y_inp = engine.a11y.lock().map(|s| s.focused_is_text_input()).unwrap_or(false);
-                if ui_mode == UiMode::Nav && (engine.cursor_is_text() || a11y_inp) {
+                focus_check_at = None;
+                let a11y_inp = engine
+                    .a11y
+                    .lock()
+                    .map(|s| s.focused_is_text_input())
+                    .unwrap_or(false);
+                if ui_mode == UiMode::Nav && a11y_inp {
                     ui_mode = UiMode::Input;
                     toast_msg = "INPUT (Esc:Nav)".to_string();
                     bar_dirty = true;
@@ -241,12 +258,16 @@ fn main() {
             }
         }
 
-        // 3. Process ALL Queued Terminal Input Events (100% Native Servo Input API!)
+        // 3. Process ALL Queued Terminal Input Events
         while let Some(ev) = reader.poll_event() {
             active_input_until = Instant::now() + Duration::from_secs(2);
 
             let ev = if ui_mode == UiMode::Nav {
                 match ev {
+                    TermEvent::Char('t') | TermEvent::Char('v') | TermEvent::Char('V') => {
+                        TermEvent::ToggleTextMode
+                    }
+                    TermEvent::Char('c') => TermEvent::ToggleColorMono,
                     TermEvent::Char('g') | TermEvent::Char('o') => TermEvent::OpenUrlBar,
                     TermEvent::Char('b') | TermEvent::Backspace => TermEvent::NavBack,
                     TermEvent::Char('f') => TermEvent::NavForward,
@@ -273,6 +294,76 @@ fn main() {
             };
 
             match ev {
+                // Global: works in BOTH Nav and Input modes!
+                TermEvent::ToggleTextMode => {
+                    if ui_mode == UiMode::VideoPlayer {
+                        continue;
+                    }
+                    if ui_mode == UiMode::Input {
+                        ui_mode = UiMode::Nav;
+                    }
+                    view_mode = match view_mode {
+                        ViewMode::Graphics => ViewMode::Text,
+                        ViewMode::Text => ViewMode::Graphics,
+                    };
+                    comp.invalidate_full_clear();
+                    last_a11y_version = u64::MAX;
+                    force_next_draw = true;
+                    need_redraw_cached = true;
+                    if view_mode == ViewMode::Text {
+                        engine.set_accessibility_active(true);
+                        engine.active_tab().webview.paint();
+                        toast_msg = "TXT MODE".to_string();
+                    } else {
+                        frame_ready.store(true, Ordering::SeqCst);
+                        toast_msg = format!("PIX {}:{}", render_mode.name(), color_mode.label());
+                    }
+                    bar_dirty = true;
+                }
+                TermEvent::ToggleColorMono => {
+                    color_mode.toggle();
+                    if view_mode == ViewMode::Graphics {
+                        comp.invalidate_full_clear();
+                        need_redraw_cached = !last_rgba.is_empty();
+                        force_next_draw = true;
+                    }
+                    toast_msg = format!("RENDER:{}", color_mode.label());
+                    bar_dirty = true;
+                }
+                TermEvent::ForceRedraw => {
+                    comp.invalidate_full_clear();
+                    last_a11y_version = u64::MAX;
+                    force_next_draw = true;
+                    need_redraw_cached = true;
+                    bar_dirty = true;
+                }
+                TermEvent::QuitApp => {
+                    let urls: Vec<String> = engine.tabs.iter().map(|t| t.url.clone()).collect();
+                    store.save_session(&urls);
+                    if let Some(mut vp) = active_video.take() {
+                        vp.stop();
+                    }
+                    wasm_srv.stop();
+                    QUIT.store(true, Ordering::SeqCst);
+                }
+                TermEvent::CtrlC => {
+                    if ui_mode == UiMode::Input {
+                        engine.send_char('c', Modifiers::CONTROL);
+                        toast_msg = "COPY".to_string();
+                        bar_dirty = true;
+                    } else if ui_mode == UiMode::UrlBar {
+                        ui_mode = UiMode::Nav;
+                        bar_dirty = true;
+                    } else {
+                        let urls: Vec<String> = engine.tabs.iter().map(|t| t.url.clone()).collect();
+                        store.save_session(&urls);
+                        if let Some(mut vp) = active_video.take() {
+                            vp.stop();
+                        }
+                        wasm_srv.stop();
+                        QUIT.store(true, Ordering::SeqCst);
+                    }
+                }
                 TermEvent::ToggleLang => {
                     lang.toggle();
                     toast_msg = format!("LANG:{}", lang.label());
@@ -288,7 +379,9 @@ fn main() {
                     }
                 }
                 TermEvent::TabNew => {
-                    if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                    if let Ok(mut s) = engine.a11y.lock() {
+                        s.clear();
+                    }
                     last_a11y_version = u64::MAX;
                     engine.new_tab(&servo, "about:blank", view_size);
                     ui_mode = UiMode::UrlBar;
@@ -304,6 +397,7 @@ fn main() {
                         engine.ensure_active_matches_size(&servo, view_size);
                         last_rgba.clear();
                         last_frame_hash = 0;
+                        last_a11y_version = u64::MAX;
                         force_next_draw = true;
                         comp.invalidate_full_clear();
                         bar_dirty = true;
@@ -318,7 +412,9 @@ fn main() {
                     }
                 }
                 TermEvent::TabNext => {
-                    if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                    if let Ok(mut s) = engine.a11y.lock() {
+                        s.clear();
+                    }
                     last_a11y_version = u64::MAX;
                     engine.next();
                     engine.ensure_active_matches_size(&servo, view_size);
@@ -329,7 +425,9 @@ fn main() {
                     bar_dirty = true;
                 }
                 TermEvent::TabPrev => {
-                    if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                    if let Ok(mut s) = engine.a11y.lock() {
+                        s.clear();
+                    }
                     last_a11y_version = u64::MAX;
                     engine.prev();
                     engine.ensure_active_matches_size(&servo, view_size);
@@ -340,7 +438,9 @@ fn main() {
                     bar_dirty = true;
                 }
                 TermEvent::TabSelect(n) => {
-                    if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                    if let Ok(mut s) = engine.a11y.lock() {
+                        s.clear();
+                    }
                     last_a11y_version = u64::MAX;
                     engine.select_one_based(n);
                     engine.ensure_active_matches_size(&servo, view_size);
@@ -351,7 +451,9 @@ fn main() {
                     bar_dirty = true;
                 }
                 TermEvent::TabSelectLast => {
-                    if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                    if let Ok(mut s) = engine.a11y.lock() {
+                        s.clear();
+                    }
                     last_a11y_version = u64::MAX;
                     engine.select_last();
                     engine.ensure_active_matches_size(&servo, view_size);
@@ -366,6 +468,7 @@ fn main() {
                     engine.new_tab(&servo, &cur_url, view_size);
                     last_rgba.clear();
                     last_frame_hash = 0;
+                    last_a11y_version = u64::MAX;
                     force_next_draw = true;
                     comp.invalidate_full_clear();
                     frame_ready.store(true, Ordering::SeqCst);
@@ -387,6 +490,7 @@ fn main() {
                     let help_url = store.ensure_help_html_url();
                     engine.navigate_active(&help_url);
                     last_frame_hash = 0;
+                    last_a11y_version = u64::MAX;
                     force_next_draw = true;
                     bar_dirty = true;
                 }
@@ -418,10 +522,14 @@ fn main() {
                 }
                 TermEvent::NavBack => {
                     if engine.go_back() {
-                    if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
-                    last_a11y_version = u64::MAX;
-                    last_a11y_spans = 0;
-                    if txt_mode { engine.set_accessibility_active(true); }
+                        if let Ok(mut s) = engine.a11y.lock() {
+                            s.clear();
+                        }
+                        last_a11y_version = u64::MAX;
+                        last_a11y_spans = 0;
+                        if view_mode == ViewMode::Text {
+                            engine.set_accessibility_active(true);
+                        }
                         toast_msg = "BACK".to_string();
                     } else {
                         toast_msg = "NO BACK".to_string();
@@ -432,10 +540,14 @@ fn main() {
                 }
                 TermEvent::NavForward => {
                     if engine.go_forward() {
-                    if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
-                    last_a11y_version = u64::MAX;
-                    last_a11y_spans = 0;
-                    if txt_mode { engine.set_accessibility_active(true); }
+                        if let Ok(mut s) = engine.a11y.lock() {
+                            s.clear();
+                        }
+                        last_a11y_version = u64::MAX;
+                        last_a11y_spans = 0;
+                        if view_mode == ViewMode::Text {
+                            engine.set_accessibility_active(true);
+                        }
                         toast_msg = "FWD".to_string();
                     } else {
                         toast_msg = "NO FWD".to_string();
@@ -446,10 +558,14 @@ fn main() {
                 }
                 TermEvent::NavReload => {
                     engine.reload_active();
-                    if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                    if let Ok(mut s) = engine.a11y.lock() {
+                        s.clear();
+                    }
                     last_a11y_version = u64::MAX;
                     last_a11y_spans = 0;
-                    if txt_mode { engine.set_accessibility_active(true); }
+                    if view_mode == ViewMode::Text {
+                        engine.set_accessibility_active(true);
+                    }
                     toast_msg = "RELOAD".to_string();
                     last_frame_hash = 0;
                     force_next_draw = true;
@@ -460,6 +576,7 @@ fn main() {
                     let z = engine.set_zoom(next);
                     toast_msg = format!("ZOOM {}%", z);
                     last_frame_hash = 0;
+                    last_a11y_version = u64::MAX;
                     force_next_draw = true;
                     bar_dirty = true;
                 }
@@ -468,6 +585,7 @@ fn main() {
                     let z = engine.set_zoom(next);
                     toast_msg = format!("ZOOM {}%", z);
                     last_frame_hash = 0;
+                    last_a11y_version = u64::MAX;
                     force_next_draw = true;
                     bar_dirty = true;
                 }
@@ -475,6 +593,7 @@ fn main() {
                     let z = engine.set_zoom(100);
                     toast_msg = format!("ZOOM {}%", z);
                     last_frame_hash = 0;
+                    last_a11y_version = u64::MAX;
                     force_next_draw = true;
                     bar_dirty = true;
                 }
@@ -483,6 +602,7 @@ fn main() {
                     view_size = viewport_for_term(cols, view_rows, mobile_ua);
                     last_rgba.clear();
                     last_frame_hash = 0;
+                    last_a11y_version = u64::MAX;
                     force_next_draw = true;
                     comp.invalidate_full_clear();
                     engine.rebuild_surface_for_size(&servo, view_size);
@@ -541,7 +661,7 @@ fn main() {
                         ui_mode = UiMode::Nav;
                         toast_msg.clear();
                         comp.invalidate_full_clear();
-                        need_redraw_cached = !last_rgba.is_empty();
+                        need_redraw_cached = true;
                         frame_ready.store(true, Ordering::SeqCst);
                         bar_dirty = true;
                         continue;
@@ -567,10 +687,18 @@ fn main() {
                 TermEvent::PageUp => {
                     let step = -((view_size.height as f64) * 0.85).max(120.0);
                     engine.send_wheel_scroll(last_cursor_px.0, last_cursor_px.1, 0.0, step);
+                    if view_mode == ViewMode::Text {
+                        engine.active_tab().webview.paint();
+                        need_redraw_cached = true;
+                    }
                 }
                 TermEvent::PageDown => {
                     let step = ((view_size.height as f64) * 0.85).max(120.0);
                     engine.send_wheel_scroll(last_cursor_px.0, last_cursor_px.1, 0.0, step);
+                    if view_mode == ViewMode::Text {
+                        engine.active_tab().webview.paint();
+                        need_redraw_cached = true;
+                    }
                 }
                 TermEvent::Home => match ui_mode {
                     UiMode::UrlBar => {
@@ -626,11 +754,12 @@ fn main() {
                     }
                 },
                 TermEvent::Scroll(dy) => {
-                    if txt_mode && !last_rgba.is_empty() {
-                        need_redraw_cached = true;
-                    }
                     if ui_mode != UiMode::VideoPlayer {
                         engine.send_wheel_scroll(last_cursor_px.0, last_cursor_px.1, 0.0, dy as f64);
+                        if view_mode == ViewMode::Text {
+                            engine.active_tab().webview.paint();
+                            need_redraw_cached = true;
+                        }
                     }
                 }
                 TermEvent::ArrowUp => match ui_mode {
@@ -643,6 +772,10 @@ fn main() {
                     }
                     UiMode::Nav => {
                         engine.send_wheel_scroll(last_cursor_px.0, last_cursor_px.1, 0.0, -72.0);
+                        if view_mode == ViewMode::Text {
+                            engine.active_tab().webview.paint();
+                            need_redraw_cached = true;
+                        }
                     }
                     _ => {}
                 },
@@ -670,6 +803,10 @@ fn main() {
                     }
                     UiMode::Nav => {
                         engine.send_wheel_scroll(last_cursor_px.0, last_cursor_px.1, 0.0, 72.0);
+                        if view_mode == ViewMode::Text {
+                            engine.active_tab().webview.paint();
+                            need_redraw_cached = true;
+                        }
                     }
                     _ => {}
                 },
@@ -689,7 +826,7 @@ fn main() {
                             }
                             ui_mode = UiMode::Nav;
                             comp.invalidate_full_clear();
-                            need_redraw_cached = !last_rgba.is_empty();
+                            need_redraw_cached = true;
                             frame_ready.store(true, Ordering::SeqCst);
                             bar_dirty = true;
                             continue;
@@ -723,9 +860,11 @@ fn main() {
                         let (px, py) =
                             cell_to_viewport_px(col, row, bar_rows, cols, view_rows, view_size);
                         last_cursor_px = (px, py);
-                        // 100% Native Servo hit-test + trusted click (works on cookie iframes, Shadow DOM, nested elements & text inputs!)
                         engine.send_mouse_click(px, py, MouseButton::Primary);
-                        cursor_check_at = Some(Instant::now() + Duration::from_millis(90));
+                        if view_mode == ViewMode::Text {
+                            engine.active_tab().webview.paint();
+                        }
+                        focus_check_at = Some(Instant::now() + Duration::from_millis(120));
                     }
                 }
                 TermEvent::Enter => match ui_mode {
@@ -735,11 +874,13 @@ fn main() {
                         if target.starts_with("mailto:") || target.starts_with("tel:") {
                             toast_msg = format!("LINK: {}", target);
                         } else if !target.is_empty() {
-                            if let Ok(mut s) = engine.a11y.lock() { s.clear(); }
+                            if let Ok(mut s) = engine.a11y.lock() {
+                                s.clear();
+                            }
                             last_a11y_version = u64::MAX;
                             last_a11y_spans = 0;
                             engine.navigate_active(&target);
-                            if txt_mode {
+                            if view_mode == ViewMode::Text {
                                 engine.set_accessibility_active(true);
                             }
                             store.record_history(&target);
@@ -753,6 +894,7 @@ fn main() {
                         if let Some(u) = store.history.get(modal_sel).cloned() {
                             engine.navigate_active(&u);
                             last_frame_hash = 0;
+                            last_a11y_version = u64::MAX;
                             force_next_draw = true;
                         } else {
                             need_redraw_cached = true;
@@ -764,6 +906,7 @@ fn main() {
                         if let Some(u) = store.bookmarks.get(modal_sel).cloned() {
                             engine.navigate_active(&u);
                             last_frame_hash = 0;
+                            last_a11y_version = u64::MAX;
                             force_next_draw = true;
                         } else {
                             need_redraw_cached = true;
@@ -808,7 +951,7 @@ fn main() {
                             }
                             ui_mode = UiMode::Nav;
                             comp.invalidate_full_clear();
-                            need_redraw_cached = !last_rgba.is_empty();
+                            need_redraw_cached = true;
                             frame_ready.store(true, Ordering::SeqCst);
                             bar_dirty = true;
                         }
@@ -822,17 +965,27 @@ fn main() {
                         engine.send_char(ch, Modifiers::empty());
                     }
                     UiMode::Nav => match raw_ch {
-                        't' | 'v' | 'V' => {
-                            txt_mode = !txt_mode;
-                            engine.set_accessibility_active(true);
-                            if txt_mode {
-                                engine.active_tab().webview.paint();
+                        'x' => {
+                            render_mode = render_mode.next();
+                            if view_mode == ViewMode::Graphics {
+                                comp.invalidate_full_clear();
+                                need_redraw_cached = !last_rgba.is_empty();
+                                force_next_draw = true;
                             }
-                            last_a11y_version = u64::MAX;
-                            force_next_draw = true;
-                            need_redraw_cached = !last_rgba.is_empty();
-                            comp.invalidate_full_clear();
-                            toast_msg = if txt_mode { "TXT MODE".to_string() } else { "PIX MODE".to_string() };
+                            toast_msg = format!("GLYPH:{}", render_mode.name());
+                            bar_dirty = true;
+                        }
+                        'e' => {
+                            exact_mode = !exact_mode;
+                            if view_mode == ViewMode::Graphics {
+                                need_redraw_cached = !last_rgba.is_empty();
+                                force_next_draw = true;
+                            }
+                            toast_msg = if exact_mode {
+                                "COLOR:EXACT".to_string()
+                            } else {
+                                "COLOR:FAST".to_string()
+                            };
                             bar_dirty = true;
                         }
                         'i' => {
@@ -842,16 +995,27 @@ fn main() {
                         }
                         'j' => {
                             engine.send_wheel_scroll(last_cursor_px.0, last_cursor_px.1, 0.0, 72.0);
+                            if view_mode == ViewMode::Text {
+                                engine.active_tab().webview.paint();
+                                need_redraw_cached = true;
+                            }
                         }
                         'k' => {
                             engine.send_wheel_scroll(last_cursor_px.0, last_cursor_px.1, 0.0, -72.0);
+                            if view_mode == ViewMode::Text {
+                                engine.active_tab().webview.paint();
+                                need_redraw_cached = true;
+                            }
                         }
                         ' ' => {
                             let step = ((view_size.height as f64) * 0.70).max(120.0);
                             engine.send_wheel_scroll(last_cursor_px.0, last_cursor_px.1, 0.0, step);
+                            if view_mode == ViewMode::Text {
+                                engine.active_tab().webview.paint();
+                                need_redraw_cached = true;
+                            }
                         }
                         'p' | 'P' => {
-                            // Play current page URL via yt-dlp + ffmpeg Octant player (no JS needed!)
                             let page_url = format!("PAGE:{}", engine.active_tab().url);
                             if let Some(mut old) = active_video.take() {
                                 old.stop();
@@ -885,7 +1049,6 @@ fn main() {
                             QUIT.store(true, Ordering::SeqCst);
                         }
                         ch if !ch.is_ascii() => {
-                            // Direct Persian/Unicode typing from Android keyboard works immediately!
                             engine.send_char(ch, Modifiers::empty());
                         }
                         _ => {}
@@ -896,18 +1059,26 @@ fn main() {
             }
         }
 
-        // Pump Servo rapidly (4x per tick) so rendering, layout, hit-testing, and input stay snappy
+        // Pump Servo rapidly (4x per tick)
         for _ in 0..4 {
             servo.spin_event_loop();
         }
 
         let mut should_flush = false;
 
-        // 4. Render Path: VideoPlayer OR Native Servo WebView (exact-36 127-step Octant)
+        // 4. Strictly Exclusive Render Path: VideoPlayer OR ViewMode::Text OR ViewMode::Graphics
         if ui_mode == UiMode::VideoPlayer {
             if let Some(ref vp) = active_video {
                 if let Some(vframe) = vp.take_frame() {
-                    comp.draw_rgba_octant(&vframe, vp.width, vp.height, bar_rows);
+                    comp.draw_rgba_gfx(
+                        &vframe,
+                        vp.width,
+                        vp.height,
+                        bar_rows,
+                        render_mode,
+                        color_mode,
+                        exact_mode,
+                    );
                     frame_count += 1;
                     should_flush = true;
                 }
@@ -923,105 +1094,126 @@ fn main() {
                 }
             }
         } else if pending_resize_rebuild_at.is_none() {
-            if last_rgba.is_empty() && last_periodic_paint.elapsed() >= Duration::from_millis(120) {
-                last_periodic_paint = Instant::now();
-                frame_ready.store(true, Ordering::SeqCst);
-            }
+            match view_mode {
+                // ==========================================================
+                // PURE TEXT MODE: ZERO Octant/Graphics rendering!
+                // ==========================================================
+                ViewMode::Text => {
+                    if last_periodic_paint.elapsed() >= Duration::from_millis(220) {
+                        last_periodic_paint = Instant::now();
+                        engine.active_tab().webview.paint();
+                    }
+                    let blink_now = (fps_timer.elapsed().as_millis() / 500) % 2 == 0;
+                    let cur_a11y_ver = engine.a11y.lock().map(|a| a.version).unwrap_or(0);
+                    let need_txt = force_next_draw
+                        || need_redraw_cached
+                        || cur_a11y_ver != last_a11y_version
+                        || (ui_mode == UiMode::Input && blink_now != last_blink);
 
-            if engine.animating.load(Ordering::SeqCst) {
-                frame_ready.store(true, Ordering::SeqCst);
-            }
-            let min_interval = if Instant::now() < active_input_until || engine.animating.load(Ordering::SeqCst) {
-                Duration::from_millis(45)
-            } else {
-                Duration::from_millis(140)
-            };
-
-            let blink_now = (fps_timer.elapsed().as_millis() / 500) % 2 == 0;
-            let cur_a11y_ver = if txt_mode {
-                engine.a11y.lock().map(|a| a.version).unwrap_or(0)
-            } else {
-                0
-            };
-            if txt_mode
-                && !last_rgba.is_empty()
-                && (cur_a11y_ver != last_a11y_version
-                    || (ui_mode == UiMode::Input && blink_now != last_blink))
-            {
-                need_redraw_cached = true;
-            }
-
-            if frame_ready.load(Ordering::SeqCst) && last_render_flush.elapsed() >= min_interval {
-                frame_ready.store(false, Ordering::SeqCst);
-                last_render_flush = Instant::now();
-
-                if let Some((rgba, iw, ih)) = engine.read_frame(view_size) {
-                    let h = fast_frame_hash(&rgba, iw, ih);
-                    if force_next_draw || h != last_frame_hash || last_rgba.is_empty() {
+                    if need_txt {
                         force_next_draw = false;
                         need_redraw_cached = false;
-                        last_frame_hash = h;
-                        last_img_w = iw;
-                        last_img_h = ih;
-                        last_rgba = rgba;
-                        comp.draw_rgba_octant(&last_rgba, last_img_w, last_img_h, bar_rows);
-                        if txt_mode {
-                            if let Ok(a11y) = engine.a11y.lock() {
-                                let (spans, media_rects) = a11y.build_layout(
-                                    view_size,
-                                    cols,
-                                    view_rows,
-                                    bar_rows,
-                                    blink_now,
-                                );
-                                last_a11y_version = a11y.version;
-                                last_a11y_spans = spans.len();
-                                last_blink = blink_now;
-                                comp.draw_txt_mode_clean(bar_rows, &media_rects, &spans);
-                                bar_dirty = true;
-                            }
+                        if let Ok(a11y) = engine.a11y.lock() {
+                            let spans = a11y.build_layout(
+                                view_size,
+                                cols,
+                                view_rows,
+                                bar_rows,
+                                blink_now,
+                            );
+                            last_a11y_version = a11y.version;
+                            last_a11y_spans = spans.len();
+                            last_blink = blink_now;
+                            let empty_msg = if a11y.nodes.is_empty() {
+                                Some("Loading page text tree... (t or Ctrl+T for Graphics)")
+                            } else {
+                                Some("No visible text on viewport (scroll j/k or press t for Graphics)")
+                            };
+                            comp.draw_txt_mode_pure(bar_rows, &spans, empty_msg);
+                            frame_count += 1;
+                            bar_dirty = true;
+                            should_flush = true;
                         }
-                        frame_count += 1;
-                        should_flush = true;
+                    }
+                }
+
+                // ==========================================================
+                // PURE GRAPHICS MODE: Exact Color / Mono C99 renderer!
+                // ==========================================================
+                ViewMode::Graphics => {
+                    if last_rgba.is_empty()
+                        && last_periodic_paint.elapsed() >= Duration::from_millis(120)
+                    {
+                        last_periodic_paint = Instant::now();
+                        frame_ready.store(true, Ordering::SeqCst);
+                    }
+                    if engine.animating.load(Ordering::SeqCst) {
+                        frame_ready.store(true, Ordering::SeqCst);
+                    }
+                    let min_interval = if Instant::now() < active_input_until
+                        || engine.animating.load(Ordering::SeqCst)
+                    {
+                        Duration::from_millis(45)
+                    } else {
+                        Duration::from_millis(140)
+                    };
+
+                    if frame_ready.load(Ordering::SeqCst)
+                        && last_render_flush.elapsed() >= min_interval
+                    {
+                        frame_ready.store(false, Ordering::SeqCst);
+                        last_render_flush = Instant::now();
+
+                        if let Some((rgba, iw, ih)) = engine.read_frame(view_size) {
+                            let h = fast_frame_hash(&rgba, iw, ih);
+                            if force_next_draw || h != last_frame_hash || last_rgba.is_empty() {
+                                force_next_draw = false;
+                                need_redraw_cached = false;
+                                last_frame_hash = h;
+                                last_img_w = iw;
+                                last_img_h = ih;
+                                last_rgba = rgba;
+                                comp.draw_rgba_gfx(
+                                    &last_rgba,
+                                    last_img_w,
+                                    last_img_h,
+                                    bar_rows,
+                                    render_mode,
+                                    color_mode,
+                                    exact_mode,
+                                );
+                                frame_count += 1;
+                                should_flush = true;
+                            } else if need_redraw_cached && !last_rgba.is_empty() {
+                                need_redraw_cached = false;
+                                comp.draw_rgba_gfx(
+                                    &last_rgba,
+                                    last_img_w,
+                                    last_img_h,
+                                    bar_rows,
+                                    render_mode,
+                                    color_mode,
+                                    exact_mode,
+                                );
+                                should_flush = true;
+                            }
+                        } else {
+                            frame_ready.store(true, Ordering::SeqCst);
+                        }
                     } else if need_redraw_cached && !last_rgba.is_empty() {
                         need_redraw_cached = false;
-                        comp.restore_base_cells();
-                        if txt_mode {
-                            if let Ok(a11y) = engine.a11y.lock() {
-                                let (spans, media_rects) = a11y.build_layout(
-                                    view_size,
-                                    cols,
-                                    view_rows,
-                                    bar_rows,
-                                    blink_now,
-                                );
-                                last_a11y_version = a11y.version;
-                                last_a11y_spans = spans.len();
-                                last_blink = blink_now;
-                                comp.draw_txt_mode_clean(bar_rows, &media_rects, &spans);
-                                bar_dirty = true;
-                            }
-                        }
+                        comp.draw_rgba_gfx(
+                            &last_rgba,
+                            last_img_w,
+                            last_img_h,
+                            bar_rows,
+                            render_mode,
+                            color_mode,
+                            exact_mode,
+                        );
                         should_flush = true;
                     }
-                } else {
-                    frame_ready.store(true, Ordering::SeqCst);
                 }
-            } else if need_redraw_cached && !last_rgba.is_empty() {
-                need_redraw_cached = false;
-                comp.restore_base_cells();
-                if txt_mode {
-                    if let Ok(a11y) = engine.a11y.lock() {
-                        let (spans, media_rects) =
-                            a11y.build_layout(view_size, cols, view_rows, bar_rows, blink_now);
-                        last_a11y_version = a11y.version;
-                        last_a11y_spans = spans.len();
-                        last_blink = blink_now;
-                        comp.draw_txt_mode_clean(bar_rows, &media_rects, &spans);
-                        bar_dirty = true;
-                    }
-                }
-                should_flush = true;
             }
         }
 
@@ -1052,16 +1244,18 @@ fn main() {
             let lang_tag = lang.label();
             let cur_url = &engine.active_tab().url;
             let tab_tag = format!("T{}/{}", engine.active + 1, engine.len());
-            let wasm_tag = if wasm_srv.is_running() { "WASM" } else { "OFF" };
             let ua_tag = if mobile_ua { "MOB" } else { "DSK" };
-            let mode_tag = if txt_mode {
-                if last_a11y_spans > 0 {
-                    format!("V72-TXT({})", last_a11y_spans)
-                } else {
-                    "V72-TXT(...)".to_string()
+            let mode_tag = match view_mode {
+                ViewMode::Text => {
+                    if last_a11y_spans > 0 {
+                        format!("TXT({})", last_a11y_spans)
+                    } else {
+                        "TXT(...)".to_string()
+                    }
                 }
-            } else {
-                "V72-PIX".to_string()
+                ViewMode::Graphics => {
+                    format!("PIX:{}:{}", render_mode.name(), color_mode.label())
+                }
             };
             let z = engine.active_tab().zoom;
             let z_tag = if z != 100 {
@@ -1077,7 +1271,7 @@ fn main() {
 
             let status = match ui_mode {
                 UiMode::UrlBar => format!(
-                    " URL [{lang_tag}]: {}  (Type:Replace Enter:Go Esc:Cancel ^U:Clear)",
+                    " URL [{lang_tag}]: {}  (Enter:Go Esc:Cancel ^U:Clear)",
                     url_buf.with_cursor_bar()
                 ),
                 UiMode::VideoPlayer => {
@@ -1099,7 +1293,7 @@ fn main() {
                     " INPUT [{tab_tag}|{lang_tag}|{mode_tag}|{ua_tag}{z_tag}] {fps}fps | {cur_url}{extra}"
                 ),
                 _ => format!(
-                    " TGB [{tab_tag}|{lang_tag}|{mode_tag}|{ua_tag}{z_tag}|{wasm_tag}] {fps}fps | {cur_url}{extra}"
+                    " TGB [{tab_tag}|{lang_tag}|{mode_tag}|{ua_tag}{z_tag}] {fps}fps | {cur_url}{extra}"
                 ),
             };
             let bg = match ui_mode {

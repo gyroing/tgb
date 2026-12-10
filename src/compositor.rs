@@ -1,5 +1,5 @@
 use std::io::{self, Write};
-use crate::render;
+use crate::render::{self, RenderColorMode, RenderMode, TerminalRenderer};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Cell {
@@ -26,6 +26,8 @@ pub enum SpanKind {
     Link,
     Heading,
     Input,
+    Button,
+    MediaPlaceholder,
 }
 
 impl SpanKind {
@@ -35,6 +37,8 @@ impl SpanKind {
             SpanKind::Link => 1,
             SpanKind::Heading => 2,
             SpanKind::Input => 3,
+            SpanKind::Button => 4,
+            SpanKind::MediaPlaceholder => 5,
         }
     }
 
@@ -43,26 +47,20 @@ impl SpanKind {
             Some(1) => SpanKind::Link,
             Some(2) => SpanKind::Heading,
             Some(3) => SpanKind::Input,
+            Some(4) => SpanKind::Button,
+            Some(5) => SpanKind::MediaPlaceholder,
             _ => SpanKind::Normal,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct MediaRect {
-    pub c0: usize,
-    pub r0: usize,
-    pub c1: usize,
-    pub r1: usize,
 }
 
 #[derive(Clone, Debug)]
 pub struct TextSpan {
     pub col: usize,
     pub row: usize,
-    pub clear_c0: usize,
-    pub clear_c1: usize,
-    pub max_cols: usize,
+    pub box_c0: usize,
+    pub box_c1: usize,
+    pub kind: SpanKind,
     pub chars: Vec<(char, SpanKind)>,
 }
 
@@ -71,7 +69,7 @@ pub struct HybridCompositor {
     pub rows: usize,
     front: Vec<Cell>,
     back: Vec<Cell>,
-    base_cells: Vec<Cell>,
+    renderer: TerminalRenderer,
     out: Vec<u8>,
     force_full: bool,
     clear_screen: bool,
@@ -85,7 +83,7 @@ impl HybridCompositor {
             rows,
             front: vec![Cell::default(); len],
             back: vec![Cell::default(); len],
-            base_cells: vec![Cell::default(); len],
+            renderer: TerminalRenderer::new(),
             out: Vec::with_capacity(len * 20),
             force_full: true,
             clear_screen: true,
@@ -103,8 +101,6 @@ impl HybridCompositor {
         self.front.resize(len, Cell::default());
         self.back.clear();
         self.back.resize(len, Cell::default());
-        self.base_cells.clear();
-        self.base_cells.resize(len, Cell::default());
         self.force_full = true;
         self.clear_screen = true;
     }
@@ -126,8 +122,19 @@ impl HybridCompositor {
         }
     }
 
-    /// Renders RGBA frame via CLAHE + 8x8 Bayer + Morphological Stroke + CIE-Lab K-Means Octant pipeline.
-    pub fn draw_rgba_octant(&mut self, rgba: &[u8], width: usize, height: usize, row_offset: usize) {
+    /// Pure Graphics Mode renderer: uses EXACTLY the two modes from `render.rs`
+    /// (Color fast/exact Octant/Sextant/Braille OR Mono C99 octant1bit.c).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rgba_gfx(
+        &mut self,
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        row_offset: usize,
+        mode: RenderMode,
+        color_mode: RenderColorMode,
+        exact: bool,
+    ) {
         self.clear_viewport(row_offset);
         if width == 0 || height == 0 || rgba.is_empty() {
             return;
@@ -137,115 +144,34 @@ impl HybridCompositor {
         if cols == 0 || avail_rows == 0 {
             return;
         }
-        let cells = render::render_rgba_to_octant_cells(rgba, width, height, cols, avail_rows, true);
+        let cells = self.renderer.render_rgba_cells(
+            rgba, width, height, cols, avail_rows, mode, color_mode, exact,
+        );
         if cells.len() == cols * avail_rows {
             for r in 0..avail_rows {
                 let dst_base = (r + row_offset) * cols;
                 let src_base = r * cols;
                 for c in 0..cols {
                     let (ch, fg, bg) = cells[src_base + c];
-                    self.back[dst_base + c] = Cell { ch, fg, bg, rtl_guard: false };
+                    self.back[dst_base + c] = Cell {
+                        ch,
+                        fg,
+                        bg,
+                        rtl_guard: false,
+                    };
                 }
-            }
-        }
-        self.base_cells.copy_from_slice(&self.back);
-    }
-
-    pub fn restore_base_cells(&mut self) {
-        if self.base_cells.len() == self.back.len() {
-            self.back.copy_from_slice(&self.base_cells);
-        }
-    }
-
-    /// Clears `[clear_c0..clear_c1)` on `span.row` using the local majority background
-    /// color so underlying rendered text pixels are wiped cleanly, then draws the text glyphs.
-    pub fn overlay_text(&mut self, spans: &[TextSpan]) {
-        for span in spans {
-            if span.row >= self.rows || span.col >= self.cols || span.chars.is_empty() {
-                continue;
-            }
-            let c0 = span.clear_c0.min(self.cols);
-            let c1 = span.clear_c1.min(self.cols);
-            if c1 <= c0 {
-                continue;
-            }
-
-            let mut sample_bg = self.back[span.row * self.cols + c0].bg;
-            let mut best_count = 0usize;
-            for c in c0..c1 {
-                let cand = self.back[span.row * self.cols + c].bg;
-                let mut cnt = 0usize;
-                for k in c0..c1 {
-                    let other = self.back[span.row * self.cols + k].bg;
-                    if cand.0.abs_diff(other.0) <= 18
-                        && cand.1.abs_diff(other.1) <= 18
-                        && cand.2.abs_diff(other.2) <= 18
-                    {
-                        cnt += 1;
-                    }
-                }
-                if cnt > best_count {
-                    best_count = cnt;
-                    sample_bg = cand;
-                }
-            }
-
-            let lum_bg = (sample_bg.0 as i32 * 3 + sample_bg.1 as i32 * 6 + sample_bg.2 as i32) / 10;
-            let base_fg = if lum_bg < 128 { (245, 247, 252) } else { (18, 20, 26) };
-
-            for c in c0..c1 {
-                self.back[span.row * self.cols + c] = Cell {
-                    ch: ' ',
-                    fg: base_fg,
-                    bg: sample_bg,
-                    rtl_guard: false,
-                };
-            }
-
-            let has_rtl = span.chars.iter().any(|&(ch, _)| crate::bidi::is_rtl_char(ch));
-            let limit = (span.col + span.max_cols).min(c1).min(self.cols);
-            let mut c = span.col.min(limit);
-            for &(ch, kind) in &span.chars {
-                if c >= limit || ch == '\n' || ch == '\r' {
-                    break;
-                }
-                if ch.is_control() {
-                    continue;
-                }
-                let mut cell_fg = match kind {
-                    SpanKind::Link => {
-                        if lum_bg < 128 { (115, 185, 255) } else { (16, 72, 185) }
-                    }
-                    SpanKind::Heading => {
-                        if lum_bg < 128 { (255, 245, 205) } else { (8, 10, 16) }
-                    }
-                    SpanKind::Input => {
-                        if lum_bg < 128 { (165, 245, 190) } else { (12, 95, 45) }
-                    }
-                    SpanKind::Normal => base_fg,
-                };
-                if has_rtl {
-                    cell_fg.2 = (cell_fg.2 & !1) | ((c & 1) as u8);
-                }
-                self.back[span.row * self.cols + c] = Cell {
-                    ch,
-                    fg: cell_fg,
-                    bg: sample_bg,
-                    rtl_guard: has_rtl,
-                };
-                c += 1;
             }
         }
     }
 
-    /// Clean TXT mode renderer: fills the viewport with the page's dominant background
-    /// color (ZERO rendered text pixels anywhere), copies ONLY `media_rects` from the
-    /// Octant buffer (`base_cells`), and then draws all `TextSpan`s cleanly on top.
-    pub fn draw_txt_mode_clean(
+    /// Pure TXT Mode renderer: ZERO pixel/Octant graphics mixed underneath!
+    /// Draws a clean high-contrast solid canvas and places each AccessKit TextSpan
+    /// at its exact viewport cell coordinates.
+    pub fn draw_txt_mode_pure(
         &mut self,
         row_offset: usize,
-        media_rects: &[MediaRect],
         spans: &[TextSpan],
+        empty_msg: Option<&str>,
     ) {
         let cols = self.cols;
         let rows = self.rows;
@@ -253,92 +179,85 @@ impl HybridCompositor {
             return;
         }
 
-        // Sample dominant background color from `base_cells`
-        let mut sample_bg = (245u8, 247u8, 250u8);
-        let step_r = ((rows - row_offset) / 10).max(1);
-        let step_c = (cols / 10).max(1);
-        let mut samples: Vec<(u8, u8, u8)> = Vec::new();
-        let mut r = row_offset;
-        while r < rows {
-            let mut c = 0;
-            while c < cols {
-                samples.push(self.base_cells[r * cols + c].bg);
-                c += step_c;
-            }
-            r += step_r;
-        }
-        let mut best_cnt = 0usize;
-        for &cand in &samples {
-            let mut cnt = 0usize;
-            for &other in &samples {
-                if cand.0.abs_diff(other.0) <= 20
-                    && cand.1.abs_diff(other.1) <= 20
-                    && cand.2.abs_diff(other.2) <= 20
-                {
-                    cnt += 1;
-                }
-            }
-            if cnt > best_cnt {
-                best_cnt = cnt;
-                sample_bg = cand;
-            }
-        }
+        let page_bg = (14u8, 17u8, 23u8);
+        let base_fg = (232u8, 237u8, 244u8);
+        let input_bg = (24u8, 36u8, 48u8);
+        let button_bg = (28u8, 34u8, 46u8);
+        let media_bg = (20u8, 24u8, 32u8);
 
-        let lum_bg = (sample_bg.0 as i32 * 3 + sample_bg.1 as i32 * 6 + sample_bg.2 as i32) / 10;
-        let base_fg = if lum_bg < 128 { (245, 247, 252) } else { (18, 20, 26) };
-
-        // 1. Fill entire viewport with clean background (eliminates 100% of rendered text)
         for row in row_offset..rows {
             for col in 0..cols {
                 self.back[row * cols + col] = Cell {
                     ch: ' ',
                     fg: base_fg,
-                    bg: sample_bg,
+                    bg: page_bg,
                     rtl_guard: false,
                 };
             }
         }
 
-        // 2. Copy ONLY non-text media rectangles (images, videos, canvas, SVG) from Octant buffer
-        for m in media_rects {
-            let r0 = m.r0.max(row_offset).min(rows);
-            let r1 = m.r1.min(rows);
-            let c0 = m.c0.min(cols);
-            let c1 = m.c1.min(cols);
-            for row in r0..r1 {
-                for col in c0..c1 {
-                    let idx = row * cols + col;
-                    self.back[idx] = self.base_cells[idx];
+        if spans.is_empty() {
+            if let Some(msg) = empty_msg {
+                let r = row_offset + (rows - row_offset) / 2;
+                let msg_len = msg.chars().count();
+                let start_c = cols.saturating_sub(msg_len) / 2;
+                let mut c = start_c;
+                for ch in msg.chars() {
+                    if c >= cols {
+                        break;
+                    }
+                    self.back[r * cols + c] = Cell {
+                        ch,
+                        fg: (150, 170, 200),
+                        bg: page_bg,
+                        rtl_guard: false,
+                    };
+                    c += 1;
                 }
             }
+            return;
         }
 
-        // 3. Draw crisp text spans on the clean background
         for span in spans {
-            if span.row >= rows || span.col >= cols || span.chars.is_empty() {
+            if span.row < row_offset || span.row >= rows || span.col >= cols || span.chars.is_empty() {
                 continue;
             }
-            let c1 = span.clear_c1.min(cols);
+            let cell_bg = match span.kind {
+                SpanKind::Input => input_bg,
+                SpanKind::Button => button_bg,
+                SpanKind::MediaPlaceholder => media_bg,
+                _ => page_bg,
+            };
+
+            // Paint subtle box fill for inputs/buttons
+            if matches!(span.kind, SpanKind::Input | SpanKind::Button) {
+                let b0 = span.box_c0.min(cols);
+                let b1 = span.box_c1.min(cols);
+                for c in b0..b1 {
+                    self.back[span.row * cols + c] = Cell {
+                        ch: ' ',
+                        fg: base_fg,
+                        bg: cell_bg,
+                        rtl_guard: false,
+                    };
+                }
+            }
+
             let has_rtl = span.chars.iter().any(|&(ch, _)| crate::bidi::is_rtl_char(ch));
-            let limit = (span.col + span.max_cols).min(c1).min(cols);
-            let mut c = span.col.min(limit);
+            let mut c = span.col;
             for &(ch, kind) in &span.chars {
-                if c >= limit || ch == '\n' || ch == '\r' {
+                if c >= cols || ch == '\n' || ch == '\r' {
                     break;
                 }
                 if ch.is_control() {
                     continue;
                 }
                 let mut cell_fg = match kind {
-                    SpanKind::Link => {
-                        if lum_bg < 128 { (115, 185, 255) } else { (16, 72, 185) }
-                    }
-                    SpanKind::Heading => {
-                        if lum_bg < 128 { (255, 245, 205) } else { (8, 10, 16) }
-                    }
-                    SpanKind::Input => {
-                        if lum_bg < 128 { (165, 245, 190) } else { (12, 95, 45) }
-                    }
+                    SpanKind::Link => (105, 185, 255),
+                    SpanKind::Heading => (255, 232, 165),
+                    SpanKind::Input => (150, 245, 185),
+                    SpanKind::Button => (255, 205, 145),
+                    SpanKind::MediaPlaceholder => (125, 140, 165),
                     SpanKind::Normal => base_fg,
                 };
                 if has_rtl {
@@ -347,7 +266,7 @@ impl HybridCompositor {
                 self.back[span.row * cols + c] = Cell {
                     ch,
                     fg: cell_fg,
-                    bg: sample_bg,
+                    bg: cell_bg,
                     rtl_guard: has_rtl,
                 };
                 c += 1;
@@ -360,7 +279,12 @@ impl HybridCompositor {
             return;
         }
         for col in 0..self.cols {
-            self.back[row * self.cols + col] = Cell { ch: ' ', fg, bg, rtl_guard: false };
+            self.back[row * self.cols + col] = Cell {
+                ch: ' ',
+                fg,
+                bg,
+                rtl_guard: false,
+            };
         }
         let mut c = 0;
         for ch in text.chars() {
@@ -368,7 +292,12 @@ impl HybridCompositor {
                 break;
             }
             let safe_ch = if ch.is_control() { ' ' } else { ch };
-            self.back[row * self.cols + c] = Cell { ch: safe_ch, fg, bg, rtl_guard: false };
+            self.back[row * self.cols + c] = Cell {
+                ch: safe_ch,
+                fg,
+                bg,
+                rtl_guard: false,
+            };
             c += 1;
         }
     }

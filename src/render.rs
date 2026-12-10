@@ -1,110 +1,419 @@
-//! High-clarity Octant (2x4) Terminal Renderer:
-//! - Percentile auto-levels + 8x8 CLAHE local contrast
-//! - 8x8 Bayer ordered dithering
-//! - Morphological black-hat & top-hat stroke extraction with Otsu thresholding & coherent stroke filtering
-//! - Despeckle pass + CIE-Lab k-means chroma quantization & lightness separation
-//! - Standard Unicode 16.0 OCTANT_TABLE (all 256 masks, exact bit order)
+//! رندر ترمینالی پرسرعت با پشتیبانی از Octant (2x4)، Sextant (2x3) و Braille (2x4)
+//! شامل حالت سریع O(N) بدون تقسیم (RECIP)، حالت دقیق (--exact)،
+//! و حالت Mono با الگوریتم دقیق C99 (octant1bit.c) با حفظ دقیق دو حالت رنگی و مونو.
 
 #![allow(dead_code)]
 
-use std::collections::VecDeque;
+pub const EMPTY_CHAR: u32 = 0x20;
+pub const MONO_FG: (u8, u8, u8) = (255, 241, 204);
+pub const MONO_BG: (u8, u8, u8) = (7, 59, 99);
 
-const WORK_SCALE: usize = 2;
 const DITHER_AMP: f32 = 20.0;
 const LINE_MIN_RESPONSE: f64 = 12.0;
 const LIGHT_LINE_MIN_RESPONSE: f64 = 24.0;
-const COLOR_CLUSTERS: usize = 10;
-const MIN_LIGHTNESS_GAP: f32 = 28.0;
 
-// ---------------------------------------------------------------------------
-// Unicode 16.0 Octant LUT
-// ---------------------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RenderMode {
+    Octant,
+    Sextant,
+    Braille,
+}
 
-const fn build_octant_lut() -> [u32; 256] {
+impl RenderMode {
+    pub fn cell_h(self) -> usize {
+        match self {
+            RenderMode::Octant | RenderMode::Braille => 4,
+            RenderMode::Sextant => 3,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RenderMode::Octant => "OCT",
+            RenderMode::Sextant => "SEX",
+            RenderMode::Braille => "BRL",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            RenderMode::Octant => RenderMode::Sextant,
+            RenderMode::Sextant => RenderMode::Braille,
+            RenderMode::Braille => RenderMode::Octant,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RenderColorMode {
+    Color,
+    Mono,
+}
+
+impl RenderColorMode {
+    pub fn toggle(&mut self) {
+        *self = match *self {
+            RenderColorMode::Color => RenderColorMode::Mono,
+            RenderColorMode::Mono => RenderColorMode::Color,
+        };
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RenderColorMode::Color => "CLR",
+            RenderColorMode::Mono => "MONO",
+        }
+    }
+}
+
+const fn build_octant_table() -> [u32; 256] {
     const SPECIAL_MASKS: [u8; 26] = [
         0x00, 0x01, 0x02, 0x03, 0x05, 0x0A, 0x0F,
         0x14, 0x28, 0x3F, 0x40, 0x50, 0x55,
         0x5A, 0x5F, 0x80, 0xA0, 0xA5, 0xAA,
         0xAF, 0xC0, 0xF0, 0xF5, 0xFA, 0xFC, 0xFF,
     ];
+
     let mut table = [0u32; 256];
     let mut mask = 0usize;
+
     while mask < 256 {
         table[mask] = match mask as u8 {
-            0x00 => 0x0020, 0x01 => 0x1CEA8, 0x02 => 0x1CEAB, 0x03 => 0x1FB82,
-            0x05 => 0x2598, 0x0A => 0x259D, 0x0F => 0x2580, 0x14 => 0x1FBE6,
-            0x28 => 0x1FBE7, 0x3F => 0x1FB85, 0x40 => 0x1CEA3, 0x50 => 0x2596,
-            0x55 => 0x258C, 0x5A => 0x259E, 0x5F => 0x259B, 0x80 => 0x1CEA0,
-            0xA0 => 0x2597, 0xA5 => 0x259A, 0xAA => 0x2590, 0xAF => 0x259C,
-            0xC0 => 0x2582, 0xF0 => 0x2584, 0xF5 => 0x2599, 0xFA => 0x259F,
-            0xFC => 0x2586, 0xFF => 0x2588,
+            0x00 => 0x0020,
+            0x01 => 0x1CEA8,
+            0x02 => 0x1CEAB,
+            0x03 => 0x1FB82,
+            0x05 => 0x2598,
+            0x0A => 0x259D,
+            0x0F => 0x2580,
+            0x14 => 0x1FBE6,
+            0x28 => 0x1FBE7,
+            0x3F => 0x1FB85,
+            0x40 => 0x1CEA3,
+            0x50 => 0x2596,
+            0x55 => 0x258C,
+            0x5A => 0x259E,
+            0x5F => 0x259B,
+            0x80 => 0x1CEA0,
+            0xA0 => 0x2597,
+            0xA5 => 0x259A,
+            0xAA => 0x2590,
+            0xAF => 0x259C,
+            0xC0 => 0x2582,
+            0xF0 => 0x2584,
+            0xF5 => 0x2599,
+            0xFA => 0x259F,
+            0xFC => 0x2586,
+            0xFF => 0x2588,
             _ => {
                 let mut skipped = 0usize;
                 let mut i = 0usize;
+
                 while i < SPECIAL_MASKS.len() {
                     if SPECIAL_MASKS[i] < mask as u8 {
                         skipped += 1;
                     }
                     i += 1;
                 }
+
                 0x1CD00 + (mask - skipped) as u32
             }
         };
+
         mask += 1;
     }
+
     table
 }
 
-pub const OCTANT_TABLE: [u32; 256] = build_octant_lut();
+pub const OCTANT_TABLE: [u32; 256] = build_octant_table();
+
+pub const SEXTANT_TABLE: [u32; 64] = [
+    0x20, 0x1FB00, 0x1FB01, 0x1FB02, 0x1FB03, 0x1FB04, 0x1FB05, 0x1FB06,
+    0x1FB07, 0x1FB08, 0x1FB09, 0x1FB0A, 0x1FB0B, 0x1FB0C, 0x1FB0D, 0x1FB0E,
+    0x1FB0F, 0x1FB10, 0x1FB11, 0x1FB12, 0x1FB13, 0x258C, 0x1FB14, 0x1FB15,
+    0x1FB16, 0x1FB17, 0x1FB18, 0x1FB19, 0x1FB1A, 0x1FB1B, 0x1FB1C, 0x1FB1D,
+    0x1FB1E, 0x1FB1F, 0x1FB20, 0x1FB21, 0x1FB22, 0x1FB23, 0x1FB24, 0x1FB25,
+    0x1FB26, 0x1FB27, 0x2590, 0x1FB28, 0x1FB29, 0x1FB2A, 0x1FB2B, 0x1FB2C,
+    0x1FB2D, 0x1FB2E, 0x1FB2F, 0x1FB30, 0x1FB31, 0x1FB32, 0x1FB33, 0x1FB34,
+    0x1FB35, 0x1FB36, 0x1FB37, 0x1FB38, 0x1FB39, 0x1FB3A, 0x1FB3B, 0x2588,
+];
+
+const fn build_bayer8() -> [[u8; 8]; 8] {
+    let mut m = [[0u8; 8]; 8];
+    let mut size = 1usize;
+    while size < 8 {
+        let mut y = 0usize;
+        while y < size {
+            let mut x = 0usize;
+            while x < size {
+                let v = m[y][x];
+                m[y][x] = 4 * v;
+                m[y][x + size] = 4 * v + 2;
+                m[y + size][x] = 4 * v + 3;
+                m[y + size][x + size] = 4 * v + 1;
+                x += 1;
+            }
+            y += 1;
+        }
+        size *= 2;
+    }
+    m
+}
+
+const BAYER8: [[u8; 8]; 8] = build_bayer8();
 
 #[inline]
 pub fn mask_to_octant(mask: u8) -> u32 {
     OCTANT_TABLE[mask as usize]
 }
 
-// ---------------------------------------------------------------------------
-// Pure-Rust Image / CV Primitives
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-struct GrayBuf {
-    w: usize,
-    h: usize,
-    data: Vec<u8>,
+#[inline]
+pub fn mask_to_sextant(mask: u8) -> u32 {
+    SEXTANT_TABLE[(mask & 0x3F) as usize]
 }
 
-impl GrayBuf {
-    fn zeros(w: usize, h: usize) -> Self {
-        Self { w, h, data: vec![0u8; w * h] }
+#[inline]
+pub fn mask_to_braille(mask: u8) -> u32 {
+    if mask == 0 {
+        return EMPTY_CHAR;
     }
-    #[inline]
-    fn get(&self, x: usize, y: usize) -> u8 {
-        self.data[y * self.w + x]
-    }
-    #[inline]
-    fn set(&mut self, x: usize, y: usize, v: u8) {
-        self.data[y * self.w + x] = v;
+    let b = (mask & 0x01)
+        | ((mask & 0x02) << 2)
+        | ((mask & 0x04) >> 1)
+        | ((mask & 0x08) << 1)
+        | ((mask & 0x10) >> 2)
+        | (mask & 0x20)
+        | (mask & 0x40)
+        | (mask & 0x80);
+    0x2800 + b as u32
+}
+
+#[inline]
+pub fn mask_to_glyph(mode: RenderMode, mask: u8) -> u32 {
+    match mode {
+        RenderMode::Octant => mask_to_octant(mask),
+        RenderMode::Sextant => mask_to_sextant(mask),
+        RenderMode::Braille => mask_to_braille(mask),
     }
 }
 
-fn rgba_to_rgb(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let n = (w * h).min(rgba.len() / 4);
-    let mut rgb = vec![0u8; w * h * 3];
-    for i in 0..n {
-        let s = i * 4;
-        let d = i * 3;
-        rgb[d] = rgba[s];
-        rgb[d + 1] = rgba[s + 1];
-        rgb[d + 2] = rgba[s + 2];
+#[inline]
+fn cluster_fast_n(px: &[[u8; 3]], n: usize) -> (u8, (u8, u8, u8), (u8, u8, u8)) {
+    const RECIP: [u32; 9] = [0, 65536, 32768, 21846, 16384, 13108, 10923, 9363, 8192];
+    let p0 = px[0];
+    let (mut min_r, mut max_r) = (p0[0], p0[0]);
+    let (mut min_g, mut max_g) = (p0[1], p0[1]);
+    let (mut min_b, mut max_b) = (p0[2], p0[2]);
+
+    for &p in &px[1..n] {
+        if p[0] < min_r { min_r = p[0]; } else if p[0] > max_r { max_r = p[0]; }
+        if p[1] < min_g { min_g = p[1]; } else if p[1] > max_g { max_g = p[1]; }
+        if p[2] < min_b { min_b = p[2]; } else if p[2] > max_b { max_b = p[2]; }
     }
-    rgb
+
+    let dr = max_r - min_r;
+    let dg = max_g - min_g;
+    let db = max_b - min_b;
+    if dr <= 6 && dg <= 6 && db <= 6 {
+        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+        for &p in &px[..n] {
+            sr += p[0] as u32;
+            sg += p[1] as u32;
+            sb += p[2] as u32;
+        }
+        let half = (n as u32) >> 1;
+        let rc = RECIP[n];
+        let c = (
+            (((sr + half) * rc) >> 16) as u8,
+            (((sg + half) * rc) >> 16) as u8,
+            (((sb + half) * rc) >> 16) as u8,
+        );
+        return (0, c, c);
+    }
+
+    let axis = if dg >= dr && dg >= db { 1 } else if dr >= db { 0 } else { 2 };
+    let mid = match axis {
+        0 => (min_r as u16 + max_r as u16) >> 1,
+        1 => (min_g as u16 + max_g as u16) >> 1,
+        _ => (min_b as u16 + max_b as u16) >> 1,
+    } as u8;
+
+    let (mut r1, mut g1, mut b1, mut n1) = (0u32, 0u32, 0u32, 0usize);
+    let (mut r2, mut g2, mut b2, mut n2) = (0u32, 0u32, 0u32, 0usize);
+    let mut mask = 0u8;
+
+    for (k, &p) in px[..n].iter().enumerate() {
+        if p[axis] > mid {
+            mask |= 1u8 << k;
+            r1 += p[0] as u32; g1 += p[1] as u32; b1 += p[2] as u32; n1 += 1;
+        } else {
+            r2 += p[0] as u32; g2 += p[1] as u32; b2 += p[2] as u32; n2 += 1;
+        }
+    }
+    if n1 == 0 || n2 == 0 {
+        let c = (p0[0], p0[1], p0[2]);
+        return (0, c, c);
+    }
+
+    let rc1 = RECIP[n1];
+    let h1 = (n1 as u32) >> 1;
+    let fg = (
+        (((r1 + h1) * rc1) >> 16) as u8,
+        (((g1 + h1) * rc1) >> 16) as u8,
+        (((b1 + h1) * rc1) >> 16) as u8,
+    );
+    let rc2 = RECIP[n2];
+    let h2 = (n2 as u32) >> 1;
+    let bg = (
+        (((r2 + h2) * rc2) >> 16) as u8,
+        (((g2 + h2) * rc2) >> 16) as u8,
+        (((b2 + h2) * rc2) >> 16) as u8,
+    );
+    if fg == bg {
+        return (0, bg, bg);
+    }
+    (mask, fg, bg)
 }
 
-fn resize_area_rgba_to_rgb(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+#[inline]
+pub fn cluster_octant_fast(px: &[[u8; 3]; 8]) -> (u8, (u8, u8, u8), (u8, u8, u8)) {
+    let (mask, fg, bg) = cluster_fast_n(px, 8);
+    if matches!(mask, 0x01 | 0x02 | 0x14 | 0x28 | 0x40 | 0x80) {
+        return (!mask, bg, fg);
+    }
+    (mask, fg, bg)
+}
+
+#[inline]
+pub fn cluster_sextant_fast(px: &[[u8; 3]; 6]) -> (u8, (u8, u8, u8), (u8, u8, u8)) {
+    cluster_fast_n(px, 6)
+}
+
+#[inline]
+pub fn cluster_braille_fast(px: &[[u8; 3]; 8]) -> (u8, (u8, u8, u8), (u8, u8, u8)) {
+    let (mask, fg, bg) = cluster_fast_n(px, 8);
+    if mask.count_ones() > 4 {
+        return (!mask, bg, fg);
+    }
+    (mask, fg, bg)
+}
+
+#[inline]
+pub fn cluster_octant_exact(px: &[[u8; 3]; 8]) -> (u8, (u8, u8, u8), (u8, u8, u8)) {
+    const INV420: [u64; 8] = [0, 420, 210, 140, 105, 84, 70, 60];
+    let p0 = px[0];
+    let mut flat = true;
+    let (mut tot_r, mut tot_g, mut tot_b) = (0u64, 0u64, 0u64);
+    for p in px {
+        if *p != p0 { flat = false; }
+        tot_r += p[0] as u64; tot_g += p[1] as u64; tot_b += p[2] as u64;
+    }
+    if flat {
+        let c = (p0[0], p0[1], p0[2]);
+        return (0, c, c);
+    }
+
+    let (mut best_mask, mut best_score, mut best_s1, mut best_n1) = (0u8, 0u64, (0u64, 0u64, 0u64), 1u64);
+    for mask in 1u8..=127u8 {
+        let (mut r1, mut g1, mut b1, mut n1) = (0u64, 0u64, 0u64, 0usize);
+        let mut m = mask;
+        while m != 0 {
+            let k = m.trailing_zeros() as usize;
+            let p = px[k];
+            r1 += p[0] as u64; g1 += p[1] as u64; b1 += p[2] as u64; n1 += 1;
+            m &= m - 1;
+        }
+        let n2 = 8 - n1;
+        let (r2, g2, b2) = (tot_r - r1, tot_g - g1, tot_b - b1);
+        let score = (r1 * r1 + g1 * g1 + b1 * b1) * INV420[n1] + (r2 * r2 + g2 * g2 + b2 * b2) * INV420[n2];
+        if score > best_score {
+            best_score = score; best_mask = mask; best_s1 = (r1, g1, b1); best_n1 = n1 as u64;
+        }
+    }
+    let n2 = 8 - best_n1;
+    let fg = (((best_s1.0 + best_n1 / 2) / best_n1) as u8, ((best_s1.1 + best_n1 / 2) / best_n1) as u8, ((best_s1.2 + best_n1 / 2) / best_n1) as u8);
+    let bg = ((((tot_r - best_s1.0) + n2 / 2) / n2) as u8, (((tot_g - best_s1.1) + n2 / 2) / n2) as u8, (((tot_b - best_s1.2) + n2 / 2) / n2) as u8);
+    if fg == bg { return (0, bg, bg); }
+    if matches!(best_mask, 0x01 | 0x02 | 0x14 | 0x28 | 0x40 | 0x80) {
+        return (!best_mask, bg, fg);
+    }
+    (best_mask, fg, bg)
+}
+
+#[inline]
+pub fn cluster_sextant_exact(px: &[[u8; 3]; 6]) -> (u8, (u8, u8, u8), (u8, u8, u8)) {
+    const INV60: [u64; 6] = [0, 60, 30, 20, 15, 12];
+    let p0 = px[0];
+    let mut flat = true;
+    let (mut tot_r, mut tot_g, mut tot_b) = (0u64, 0u64, 0u64);
+    for p in px {
+        if *p != p0 { flat = false; }
+        tot_r += p[0] as u64; tot_g += p[1] as u64; tot_b += p[2] as u64;
+    }
+    if flat {
+        let c = (p0[0], p0[1], p0[2]);
+        return (0, c, c);
+    }
+
+    let (mut best_mask, mut best_score, mut best_s1, mut best_n1) = (0u8, 0u64, (0u64, 0u64, 0u64), 1u64);
+    for mask in 1u8..=31u8 {
+        let (mut r1, mut g1, mut b1, mut n1) = (0u64, 0u64, 0u64, 0usize);
+        let mut m = mask;
+        while m != 0 {
+            let k = m.trailing_zeros() as usize;
+            let p = px[k];
+            r1 += p[0] as u64; g1 += p[1] as u64; b1 += p[2] as u64; n1 += 1;
+            m &= m - 1;
+        }
+        let n2 = 6 - n1;
+        let (r2, g2, b2) = (tot_r - r1, tot_g - g1, tot_b - b1);
+        let score = (r1 * r1 + g1 * g1 + b1 * b1) * INV60[n1] + (r2 * r2 + g2 * g2 + b2 * b2) * INV60[n2];
+        if score > best_score {
+            best_score = score; best_mask = mask; best_s1 = (r1, g1, b1); best_n1 = n1 as u64;
+        }
+    }
+    let n2 = 6 - best_n1;
+    let fg = (((best_s1.0 + best_n1 / 2) / best_n1) as u8, ((best_s1.1 + best_n1 / 2) / best_n1) as u8, ((best_s1.2 + best_n1 / 2) / best_n1) as u8);
+    let bg = ((((tot_r - best_s1.0) + n2 / 2) / n2) as u8, (((tot_g - best_s1.1) + n2 / 2) / n2) as u8, (((tot_b - best_s1.2) + n2 / 2) / n2) as u8);
+    if fg == bg { return (0, bg, bg); }
+    (best_mask, fg, bg)
+}
+
+#[inline]
+pub fn cluster_braille_exact(px: &[[u8; 3]; 8]) -> (u8, (u8, u8, u8), (u8, u8, u8)) {
+    let (mask, fg, bg) = cluster_octant_exact(px);
+    if mask.count_ones() > 4 {
+        return (!mask, bg, fg);
+    }
+    (mask, fg, bg)
+}
+
+/* ---------------------------------------------------------------------------
+ * Area-average RGBA -> RGB resizer for exact subpixel grid alignment
+ * --------------------------------------------------------------------------- */
+
+fn resize_rgba_to_rgb_into(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    dst: &mut Vec<u8>,
+) {
+    dst.resize(dw * dh * 3, 0);
     if sw == dw && sh == dh {
-        return rgba_to_rgb(src, sw, sh);
+        let n = (sw * sh).min(src.len() / 4);
+        for i in 0..n {
+            let s = i * 4;
+            let d = i * 3;
+            dst[d] = src[s];
+            dst[d + 1] = src[s + 1];
+            dst[d + 2] = src[s + 2];
+        }
+        return;
     }
-    let mut dst = vec![0u8; dw * dh * 3];
+
     let sx_scale = sw as f64 / dw as f64;
     let sy_scale = sh as f64 / dh as f64;
 
@@ -149,287 +458,208 @@ fn resize_area_rgba_to_rgb(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usiz
             }
         }
     }
-    dst
 }
 
-fn resize_area_rgb(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
-    if sw == dw && sh == dh {
-        return src.to_vec();
+/* ---------------------------------------------------------------------------
+ * موتور مونو ۱ بیتی دقیقاً مطابق با الگوریتم C99 (`octant1bit.c`)
+ * --------------------------------------------------------------------------- */
+
+fn percentile_u8(bytes: &[u8], p: f64) -> u8 {
+    let mut hist = [0usize; 256];
+    for &b in bytes {
+        hist[b as usize] += 1;
     }
-    let mut dst = vec![0u8; dw * dh * 3];
-    let sx_scale = sw as f64 / dw as f64;
-    let sy_scale = sh as f64 / dh as f64;
-
-    for dy in 0..dh {
-        let y0 = dy as f64 * sy_scale;
-        let y1 = (dy + 1) as f64 * sy_scale;
-        let iy0 = (y0.floor() as usize).min(sh - 1);
-        let iy1 = (y1.ceil() as usize).min(sh);
-
-        for dx in 0..dw {
-            let x0 = dx as f64 * sx_scale;
-            let x1 = (dx + 1) as f64 * sx_scale;
-            let ix0 = (x0.floor() as usize).min(sw - 1);
-            let ix1 = (x1.ceil() as usize).min(sw);
-
-            let mut acc = [0.0f64; 3];
-            let mut wsum = 0.0f64;
-
-            for sy in iy0..iy1 {
-                let wy = (y1.min((sy + 1) as f64) - y0.max(sy as f64)).max(0.0);
-                if wy == 0.0 { continue; }
-                let row = sy * sw;
-                for sx in ix0..ix1 {
-                    let wx = (x1.min((sx + 1) as f64) - x0.max(sx as f64)).max(0.0);
-                    let w = wx * wy;
-                    if w == 0.0 { continue; }
-                    let idx = (row + sx) * 3;
-                    acc[0] += src[idx] as f64 * w;
-                    acc[1] += src[idx + 1] as f64 * w;
-                    acc[2] += src[idx + 2] as f64 * w;
-                    wsum += w;
-                }
-            }
-
-            let out = (dy * dw + dx) * 3;
-            if wsum > 0.0 {
-                dst[out] = (acc[0] / wsum).round().clamp(0.0, 255.0) as u8;
-                dst[out + 1] = (acc[1] / wsum).round().clamp(0.0, 255.0) as u8;
-                dst[out + 2] = (acc[2] / wsum).round().clamp(0.0, 255.0) as u8;
-            }
+    let target = (((bytes.len() as f64) * p / 100.0).ceil() as usize).max(1);
+    let mut acc = 0usize;
+    for v in 0..256 {
+        acc += hist[v];
+        if acc >= target {
+            return v as u8;
         }
     }
-    dst
+    255
 }
 
-fn resize_area_gray(src: &GrayBuf, dw: usize, dh: usize) -> GrayBuf {
-    if src.w == dw && src.h == dh {
-        return src.clone();
-    }
-    let mut dst = GrayBuf::zeros(dw, dh);
-    let sx_scale = src.w as f64 / dw as f64;
-    let sy_scale = src.h as f64 / dh as f64;
+fn clahe_8x8_into(src: &[u8], w: usize, h: usize, clip_limit: f32, out: &mut Vec<u8>) {
+    const TILES_X: usize = 8;
+    const TILES_Y: usize = 8;
+    let mut cdfs = [[0u8; 256]; TILES_X * TILES_Y];
 
-    for dy in 0..dh {
-        let y0 = dy as f64 * sy_scale;
-        let y1 = (dy + 1) as f64 * sy_scale;
-        let iy0 = (y0.floor() as usize).min(src.h - 1);
-        let iy1 = (y1.ceil() as usize).min(src.h);
-
-        for dx in 0..dw {
-            let x0 = dx as f64 * sx_scale;
-            let x1 = (dx + 1) as f64 * sx_scale;
-            let ix0 = (x0.floor() as usize).min(src.w - 1);
-            let ix1 = (x1.ceil() as usize).min(src.w);
-
-            let mut acc = 0.0f64;
-            let mut wsum = 0.0f64;
-
-            for sy in iy0..iy1 {
-                let wy = (y1.min((sy + 1) as f64) - y0.max(sy as f64)).max(0.0);
-                if wy == 0.0 { continue; }
-                let row = sy * src.w;
-                for sx in ix0..ix1 {
-                    let wx = (x1.min((sx + 1) as f64) - x0.max(sx as f64)).max(0.0);
-                    let w = wx * wy;
-                    acc += src.data[row + sx] as f64 * w;
-                    wsum += w;
-                }
-            }
-
-            if wsum > 0.0 {
-                dst.set(dx, dy, (acc / wsum).round().clamp(0.0, 255.0) as u8);
-            }
-        }
-    }
-    dst
-}
-
-fn rgb_to_gray(rgb: &[u8], w: usize, h: usize) -> GrayBuf {
-    let mut out = GrayBuf::zeros(w, h);
-    for i in 0..w * h {
-        let r = rgb[i * 3] as f32;
-        let g = rgb[i * 3 + 1] as f32;
-        let b = rgb[i * 3 + 2] as f32;
-        out.data[i] = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
-    }
-    out
-}
-
-fn clahe_8x8(src: &GrayBuf, clip_limit: f32) -> GrayBuf {
-    let tiles_x = 8usize;
-    let tiles_y = 8usize;
-    let w = src.w;
-    let h = src.h;
-
-    let mut cdfs = vec![[0u8; 256]; tiles_x * tiles_y];
-
-    for ty in 0..tiles_y {
-        let y0 = ty * h / tiles_y;
-        let y1 = ((ty + 1) * h / tiles_y).max(y0 + 1).min(h);
-        for tx in 0..tiles_x {
-            let x0 = tx * w / tiles_x;
-            let x1 = ((tx + 1) * w / tiles_x).max(x0 + 1).min(w);
+    for ty in 0..TILES_Y {
+        let y0 = ty * h / TILES_Y;
+        let y1 = (((ty + 1) * h / TILES_Y).max(y0 + 1)).min(h);
+        for tx in 0..TILES_X {
+            let x0 = tx * w / TILES_X;
+            let x1 = (((tx + 1) * w / TILES_X).max(x0 + 1)).min(w);
 
             let mut hist = [0u32; 256];
             let area = ((x1 - x0) * (y1 - y0)) as u32;
             for y in y0..y1 {
+                let row = y * w;
                 for x in x0..x1 {
-                    hist[src.get(x, y) as usize] += 1;
+                    hist[src[row + x] as usize] += 1;
                 }
             }
 
             let limit = ((clip_limit * area as f32 / 256.0).round() as u32).max(1);
             let mut excess = 0u32;
-            for v in hist.iter_mut() {
-                if *v > limit {
-                    excess += *v - limit;
-                    *v = limit;
+            for hv in &mut hist {
+                if *hv > limit {
+                    excess += *hv - limit;
+                    *hv = limit;
                 }
             }
             let redist = excess / 256;
             let rem = (excess % 256) as usize;
-            for (i, v) in hist.iter_mut().enumerate() {
-                *v += redist + if i < rem { 1 } else { 0 };
+            for i in 0..256 {
+                hist[i] += redist + if i < rem { 1 } else { 0 };
             }
 
             let mut acc = 0u32;
-            let cdf = &mut cdfs[ty * tiles_x + tx];
+            let cdf = &mut cdfs[ty * TILES_X + tx];
+            let area_f = area.max(1) as f32;
             for i in 0..256 {
                 acc += hist[i];
-                cdf[i] = ((acc as f32 * 255.0) / area as f32).round().clamp(0.0, 255.0) as u8;
+                cdf[i] = ((acc as f32 * 255.0) / area_f).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
 
-    let mut dst = GrayBuf::zeros(w, h);
+    out.resize(w * h, 0);
+    let wf = w as f32;
+    let hf = h as f32;
+
     for y in 0..h {
-        let fy = (y as f32 + 0.5) * tiles_y as f32 / h as f32 - 0.5;
-        let ty0 = (fy.floor() as isize).clamp(0, tiles_y as isize - 1) as usize;
-        let ty1 = (ty0 + 1).min(tiles_y - 1);
-        let wy = (fy - ty0 as f32).clamp(0.0, 1.0);
+        let fy = (y as f32 + 0.5) * (TILES_Y as f32) / hf - 0.5;
+        let ty0_i = (fy.floor() as i32).clamp(0, (TILES_Y - 1) as i32);
+        let ty0 = ty0_i as usize;
+        let ty1 = (ty0 + 1).min(TILES_Y - 1);
+        let wy = (fy - ty0_i as f32).clamp(0.0, 1.0);
+        let inv_wy = 1.0 - wy;
+        let row = y * w;
 
         for x in 0..w {
-            let fx = (x as f32 + 0.5) * tiles_x as f32 / w as f32 - 0.5;
-            let tx0 = (fx.floor() as isize).clamp(0, tiles_x as isize - 1) as usize;
-            let tx1 = (tx0 + 1).min(tiles_x - 1);
-            let wx = (fx - tx0 as f32).clamp(0.0, 1.0);
+            let fx = (x as f32 + 0.5) * (TILES_X as f32) / wf - 0.5;
+            let tx0_i = (fx.floor() as i32).clamp(0, (TILES_X - 1) as i32);
+            let tx0 = tx0_i as usize;
+            let tx1 = (tx0 + 1).min(TILES_X - 1);
+            let wx = (fx - tx0_i as f32).clamp(0.0, 1.0);
+            let inv_wx = 1.0 - wx;
 
-            let v = src.get(x, y) as usize;
-            let c00 = cdfs[ty0 * tiles_x + tx0][v] as f32;
-            let c10 = cdfs[ty0 * tiles_x + tx1][v] as f32;
-            let c01 = cdfs[ty1 * tiles_x + tx0][v] as f32;
-            let c11 = cdfs[ty1 * tiles_x + tx1][v] as f32;
+            let v = src[row + x] as usize;
+            let c00 = cdfs[ty0 * TILES_X + tx0][v] as f32;
+            let c10 = cdfs[ty0 * TILES_X + tx1][v] as f32;
+            let c01 = cdfs[ty1 * TILES_X + tx0][v] as f32;
+            let c11 = cdfs[ty1 * TILES_X + tx1][v] as f32;
 
-            let top = c00 * (1.0 - wx) + c10 * wx;
-            let bot = c01 * (1.0 - wx) + c11 * wx;
-            dst.set(x, y, (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8);
+            let top = c00 * inv_wx + c10 * wx;
+            let bot = c01 * inv_wx + c11 * wx;
+            out[row + x] = (top * inv_wy + bot * wy).round().clamp(0.0, 255.0) as u8;
         }
     }
-    dst
 }
 
 #[inline]
-fn reflect101(i: isize, len: usize) -> usize {
-    if len <= 1 { return 0; }
-    let mut idx = i;
+fn reflect101(mut idx: isize, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
     let n = len as isize;
     while idx < 0 || idx >= n {
-        if idx < 0 { idx = -idx; }
-        if idx >= n { idx = 2 * n - 2 - idx; }
+        if idx < 0 {
+            idx = -idx;
+        }
+        if idx >= n {
+            idx = 2 * n - 2 - idx;
+        }
     }
     idx as usize
 }
 
-fn gaussian_blur(src: &GrayBuf, sigma: f64) -> GrayBuf {
+fn gaussian_blur_into(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    sigma: f64,
+    tmp: &mut Vec<f32>,
+    out: &mut Vec<u8>,
+) {
     let radius = ((sigma * 3.0).ceil() as isize).max(1);
     let ksize = (radius * 2 + 1) as usize;
-    let mut kernel = vec![0.0f32; ksize];
+    let mut kernel = [0.0f32; 17];
     let mut sum = 0.0f32;
     let denom = 2.0 * sigma * sigma;
     for i in -radius..=radius {
-        let v = (-(i * i) as f64 / denom).exp() as f32;
+        let v = ((-(i * i) as f64) / denom).exp() as f32;
         kernel[(i + radius) as usize] = v;
         sum += v;
     }
-    for v in kernel.iter_mut() { *v /= sum; }
+    for k in &mut kernel[..ksize] {
+        *k /= sum;
+    }
 
-    let mut tmp = vec![0.0f32; src.w * src.h];
-    for y in 0..src.h {
-        let row = y * src.w;
-        for x in 0..src.w {
+    tmp.resize(w * h, 0.0);
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
             let mut acc = 0.0f32;
             for k in -radius..=radius {
-                let sx = reflect101(x as isize + k, src.w);
-                acc += src.data[row + sx] as f32 * kernel[(k + radius) as usize];
+                let sx = reflect101(x as isize + k, w);
+                acc += src[row + sx] as f32 * kernel[(k + radius) as usize];
             }
             tmp[row + x] = acc;
         }
     }
 
-    let mut dst = GrayBuf::zeros(src.w, src.h);
-    for y in 0..src.h {
-        for x in 0..src.w {
+    out.resize(w * h, 0);
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
             let mut acc = 0.0f32;
             for k in -radius..=radius {
-                let sy = reflect101(y as isize + k, src.h);
-                acc += tmp[sy * src.w + x] * kernel[(k + radius) as usize];
+                let sy = reflect101(y as isize + k, h);
+                acc += tmp[sy * w + x] * kernel[(k + radius) as usize];
             }
-            dst.set(x, y, acc.round().clamp(0.0, 255.0) as u8);
+            out[row + x] = acc.round().clamp(0.0, 255.0) as u8;
         }
     }
-    dst
 }
 
-fn morph_cross_3x3(src: &GrayBuf, dilate: bool) -> GrayBuf {
-    let mut dst = GrayBuf::zeros(src.w, src.h);
-    let offsets: [(isize, isize); 5] = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)];
-    for y in 0..src.h {
-        for x in 0..src.w {
-            let mut best = if dilate { 0u8 } else { 255u8 };
-            for &(dx, dy) in &offsets {
-                let nx = x as isize + dx;
-                let ny = y as isize + dy;
-                if nx >= 0 && nx < src.w as isize && ny >= 0 && ny < src.h as isize {
-                    let v = src.get(nx as usize, ny as usize);
-                    best = if dilate { best.max(v) } else { best.min(v) };
-                }
+fn morph_cross_3x3_into(src: &[u8], w: usize, h: usize, dilate: bool, out: &mut Vec<u8>) {
+    out.resize(w * h, 0);
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut best = src[row + x];
+            if dilate {
+                if x > 0 { best = best.max(src[row + x - 1]); }
+                if x + 1 < w { best = best.max(src[row + x + 1]); }
+                if y > 0 { best = best.max(src[row - w + x]); }
+                if y + 1 < h { best = best.max(src[row + w + x]); }
+            } else {
+                if x > 0 { best = best.min(src[row + x - 1]); }
+                if x + 1 < w { best = best.min(src[row + x + 1]); }
+                if y > 0 { best = best.min(src[row - w + x]); }
+                if y + 1 < h { best = best.min(src[row + w + x]); }
             }
-            dst.set(x, y, best);
+            out[row + x] = best;
         }
     }
-    dst
 }
 
-fn morph_blackhat_3x3(src: &GrayBuf) -> GrayBuf {
-    let closed = morph_cross_3x3(&morph_cross_3x3(src, true), false);
-    let mut out = GrayBuf::zeros(src.w, src.h);
-    for i in 0..src.data.len() {
-        out.data[i] = closed.data[i].saturating_sub(src.data[i]);
-    }
-    out
-}
-
-fn morph_tophat_3x3(src: &GrayBuf) -> GrayBuf {
-    let opened = morph_cross_3x3(&morph_cross_3x3(src, false), true);
-    let mut out = GrayBuf::zeros(src.w, src.h);
-    for i in 0..src.data.len() {
-        out.data[i] = src.data[i].saturating_sub(opened.data[i]);
-    }
-    out
-}
-
-fn otsu_threshold(src: &GrayBuf) -> f64 {
+fn otsu_threshold(src: &[u8]) -> f64 {
     let mut hist = [0u64; 256];
-    for &b in &src.data { hist[b as usize] += 1; }
-    let total = src.data.len() as f64;
-    if total == 0.0 { return 0.0; }
-
-    let mut sum_all = 0.0f64;
-    for (i, &c) in hist.iter().enumerate() {
-        sum_all += i as f64 * c as f64;
+    for &b in src {
+        hist[b as usize] += 1;
     }
-
+    let total = src.len() as f64;
+    if total == 0.0 {
+        return 0.0;
+    }
+    let mut sum_all = 0.0f64;
+    for i in 0..256 {
+        sum_all += (i as f64) * (hist[i] as f64);
+    }
     let mut w_b = 0.0f64;
     let mut sum_b = 0.0f64;
     let mut max_var = -1.0f64;
@@ -437,13 +667,18 @@ fn otsu_threshold(src: &GrayBuf) -> f64 {
 
     for t in 0..256 {
         w_b += hist[t] as f64;
-        if w_b == 0.0 { continue; }
+        if w_b == 0.0 {
+            continue;
+        }
         let w_f = total - w_b;
-        if w_f == 0.0 { break; }
-        sum_b += t as f64 * hist[t] as f64;
+        if w_f == 0.0 {
+            break;
+        }
+        sum_b += (t as f64) * (hist[t] as f64);
         let m_b = sum_b / w_b;
         let m_f = (sum_all - sum_b) / w_f;
-        let var = w_b * w_f * (m_b - m_f) * (m_b - m_f);
+        let diff = m_b - m_f;
+        let var = w_b * w_f * diff * diff;
         if var > max_var {
             max_var = var;
             best_t = t;
@@ -452,398 +687,354 @@ fn otsu_threshold(src: &GrayBuf) -> f64 {
     best_t as f64
 }
 
-fn threshold_binary(src: &GrayBuf, thresh: f64) -> GrayBuf {
-    let t = thresh.floor() as u8;
-    let mut out = GrayBuf::zeros(src.w, src.h);
-    for i in 0..src.data.len() {
-        if src.data[i] > t { out.data[i] = 255; }
-    }
-    out
-}
-
-fn keep_coherent_strokes(mask: &GrayBuf, min_area: i32, min_span: i32) -> Vec<bool> {
-    let w = mask.w;
-    let h = mask.h;
-    let mut visited = vec![false; w * h];
-    let mut out = vec![false; w * h];
-    let mut queue = VecDeque::new();
-    let mut comp = Vec::new();
+#[allow(clippy::too_many_arguments)]
+fn keep_coherent_strokes_into(
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    min_area: usize,
+    min_span: usize,
+    visited: &mut Vec<u8>,
+    qx: &mut Vec<usize>,
+    qy: &mut Vec<usize>,
+    comp: &mut Vec<usize>,
+    out: &mut Vec<u8>,
+) {
+    let n = w * h;
+    visited.clear();
+    visited.resize(n, 0);
+    out.clear();
+    out.resize(n, 0);
 
     for y in 0..h {
         for x in 0..w {
             let start = y * w + x;
-            if mask.data[start] == 0 || visited[start] { continue; }
-
-            visited[start] = true;
-            queue.clear();
+            if mask[start] == 0 || visited[start] != 0 {
+                continue;
+            }
+            visited[start] = 1;
+            qx.clear();
+            qy.clear();
             comp.clear();
-            queue.push_back((x, y));
+            qx.push(x);
+            qy.push(y);
+            let mut head = 0usize;
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (x, x, y, y);
 
-            let (mut min_x, mut max_x) = (x, x);
-            let (mut min_y, mut max_y) = (y, y);
-
-            while let Some((cx, cy)) = queue.pop_front() {
+            while head < qx.len() {
+                let cx = qx[head];
+                let cy = qy[head];
+                head += 1;
                 comp.push(cy * w + cx);
-                min_x = min_x.min(cx);
-                max_x = max_x.max(cx);
-                min_y = min_y.min(cy);
-                max_y = max_y.max(cy);
+                if cx < min_x { min_x = cx; }
+                if cx > max_x { max_x = cx; }
+                if cy < min_y { min_y = cy; }
+                if cy > max_y { max_y = cy; }
 
                 let y0 = cy.saturating_sub(1);
                 let y1 = (cy + 1).min(h - 1);
                 let x0 = cx.saturating_sub(1);
                 let x1 = (cx + 1).min(w - 1);
-
                 for ny in y0..=y1 {
+                    let nrow = ny * w;
                     for nx in x0..=x1 {
-                        let ni = ny * w + nx;
-                        if mask.data[ni] != 0 && !visited[ni] {
-                            visited[ni] = true;
-                            queue.push_back((nx, ny));
+                        let ni = nrow + nx;
+                        if mask[ni] != 0 && visited[ni] == 0 {
+                            visited[ni] = 1;
+                            qx.push(nx);
+                            qy.push(ny);
                         }
                     }
                 }
             }
 
-            let area = comp.len() as i32;
-            let bw = (max_x - min_x + 1) as i32;
-            let bh = (max_y - min_y + 1) as i32;
-            if area >= min_area && bw.max(bh) >= min_span {
-                for &idx in &comp {
-                    out[idx] = true;
+            if comp.len() >= min_area && (max_x - min_x + 1).max(max_y - min_y + 1) >= min_span {
+                for &idx in comp.iter() {
+                    out[idx] = 1;
                 }
             }
         }
     }
-    out
 }
 
-fn percentile_u8(bytes: &[u8], p: f64) -> u8 {
-    let mut hist = [0usize; 256];
-    for &b in bytes { hist[b as usize] += 1; }
-    let target = ((bytes.len() as f64) * p / 100.0).ceil() as usize;
-    let mut acc = 0usize;
-    for (v, &c) in hist.iter().enumerate() {
-        acc += c;
-        if acc >= target.max(1) { return v as u8; }
+#[derive(Default)]
+pub struct TerminalRenderer {
+    rgb_buf: Vec<u8>,
+    gray: Vec<u8>,
+    leveled: Vec<u8>,
+    tone: Vec<u8>,
+    bits: Vec<u8>,
+    before_bits: Vec<u8>,
+    blur_tmp: Vec<f32>,
+    smooth: Vec<u8>,
+    morph_t1: Vec<u8>,
+    morph_t2: Vec<u8>,
+    blackhat: Vec<u8>,
+    tophat: Vec<u8>,
+    dark_lines: Vec<u8>,
+    light_lines: Vec<u8>,
+    dark_strokes: Vec<u8>,
+    light_strokes: Vec<u8>,
+    bfs_visited: Vec<u8>,
+    bfs_qx: Vec<usize>,
+    bfs_qy: Vec<usize>,
+    bfs_comp: Vec<usize>,
+}
+
+impl TerminalRenderer {
+    pub fn new() -> Self {
+        Self::default()
     }
-    255
-}
 
-const fn bayer8() -> [[u8; 8]; 8] {
-    let mut m = [[0u8; 8]; 8];
-    let mut size = 1usize;
-    while size < 8 {
-        let mut y = 0usize;
-        while y < size {
-            let mut x = 0usize;
-            while x < size {
-                let v = m[y][x];
-                m[y][x] = 4 * v;
-                m[y][x + size] = 4 * v + 2;
-                m[y + size][x] = 4 * v + 3;
-                m[y + size][x + size] = 4 * v + 1;
-                x += 1;
-            }
-            y += 1;
+    /// Renders an RGBA buffer into `cols * rows` cells `(char, fg_rgb, bg_rgb)` using
+    /// EXACTLY the two modes from `render.rs`:
+    /// - `RenderColorMode::Color`: Fast O(N) / exact Octant/Sextant/Braille clustering
+    /// - `RenderColorMode::Mono`: Exact C99 `octant1bit.c` 6-stage pipeline with `MONO_FG`/`MONO_BG`
+    pub fn render_rgba_cells(
+        &mut self,
+        rgba: &[u8],
+        src_w: usize,
+        src_h: usize,
+        cols: usize,
+        rows: usize,
+        mode: RenderMode,
+        color_mode: RenderColorMode,
+        exact: bool,
+    ) -> Vec<(char, (u8, u8, u8), (u8, u8, u8))> {
+        if src_w == 0 || src_h == 0 || cols == 0 || rows == 0 || rgba.is_empty() {
+            return Vec::new();
         }
-        size *= 2;
-    }
-    m
-}
+        let ch = mode.cell_h();
+        let px_w = cols * 2;
+        let px_h = rows * ch;
 
-const BAYER8: [[u8; 8]; 8] = bayer8();
+        resize_rgba_to_rgb_into(rgba, src_w, src_h, px_w, px_h, &mut self.rgb_buf);
 
-fn process_work_frame(
-    work_rgb: &[u8],
-    work_w: usize,
-    work_h: usize,
-    output_width: usize,
-    output_height: usize,
-    want_color: bool,
-) -> (Vec<u8>, Vec<u8>) {
-    let gray = rgb_to_gray(work_rgb, work_w, work_h);
-
-    let lo = percentile_u8(&gray.data, 1.0) as i32;
-    let p99 = percentile_u8(&gray.data, 99.0) as i32;
-    let hi = p99.max(lo + 32);
-
-    let flat = p99 - lo < 8;
-    let leveled = GrayBuf {
-        w: work_w,
-        h: work_h,
-        data: if flat {
-            gray.data.clone()
-        } else {
-            gray.data
-                .iter()
-                .map(|&v| (((v as i32 - lo) * 255) / (hi - lo)).clamp(0, 255) as u8)
-                .collect()
-        },
-    };
-
-    let tone = clahe_8x8(&leveled, 2.0);
-    let small = resize_area_gray(&tone, output_width, output_height);
-
-    let rgb_out = if want_color {
-        resize_area_rgb(work_rgb, work_w, work_h, output_width, output_height)
-    } else {
-        Vec::new()
-    };
-
-    let mut bits = vec![0u8; output_width * output_height];
-    for y in 0..output_height {
-        for x in 0..output_width {
-            let i = y * output_width + x;
-            let b = BAYER8[y % 8][x % 8] as f32;
-            let threshold = 127.5 + DITHER_AMP * 2.0 * ((b + 0.5) / 64.0 - 0.5);
-            bits[i] = (small.data[i] as f32 > threshold) as u8;
+        match color_mode {
+            RenderColorMode::Color => self.render_color_cells(cols, rows, px_w, mode, exact),
+            RenderColorMode::Mono => self.render_mono_c99_cells(cols, rows, px_w, px_h, mode),
         }
     }
 
-    let smooth = gaussian_blur(&small, 0.6);
-    let blackhat = morph_blackhat_3x3(&smooth);
-    let otsu = otsu_threshold(&blackhat);
-    let dark_lines = threshold_binary(&blackhat, otsu.max(LINE_MIN_RESPONSE));
+    fn render_color_cells(
+        &self,
+        cols: usize,
+        rows: usize,
+        px_w: usize,
+        mode: RenderMode,
+        exact: bool,
+    ) -> Vec<(char, (u8, u8, u8), (u8, u8, u8))> {
+        let ch = mode.cell_h();
+        let mut out = Vec::with_capacity(cols * rows);
 
-    let tophat = morph_tophat_3x3(&smooth);
-    let otsu_light = otsu_threshold(&tophat);
-    let light_lines = threshold_binary(&tophat, otsu_light.max(LIGHT_LINE_MIN_RESPONSE));
-
-    let dark_strokes = keep_coherent_strokes(&dark_lines, 3, 3);
-    let light_strokes = keep_coherent_strokes(&light_lines, 3, 3);
-
-    for i in 0..bits.len() {
-        if dark_strokes[i] {
-            bits[i] = 0;
-        } else if light_strokes[i] {
-            bits[i] = 1;
-        }
-    }
-
-    let w = output_width;
-    let h = output_height;
-    let before = bits.clone();
-    for y in 1..h.saturating_sub(1) {
-        for x in 1..w.saturating_sub(1) {
-            let mut sum = 0u8;
-            for dy in 0..3usize {
-                for dx in 0..3usize {
-                    sum += before[(y + dy - 1) * w + (x + dx - 1)];
-                }
-            }
-            let i = y * w + x;
-            if before[i] == 1 && sum == 1 {
-                bits[i] = 0;
-            } else if before[i] == 0 && sum == 8 {
-                bits[i] = 1;
-            }
-        }
-    }
-
-    (bits, rgb_out)
-}
-
-// ---------------------------------------------------------------------------
-// CIE-Lab K-Means Color Layer
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-}
-
-#[inline]
-fn linear_to_srgb(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
-}
-
-fn rgb_to_lab(rgb: [f32; 3]) -> [f32; 3] {
-    let (r, g, b) = (srgb_to_linear(rgb[0]), srgb_to_linear(rgb[1]), srgb_to_linear(rgb[2]));
-    let x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047;
-    let y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
-    let z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883;
-    let f = |t: f32| if t > 0.008856 { t.cbrt() } else { 7.787 * t + 16.0 / 116.0 };
-    let (fx, fy, fz) = (f(x), f(y), f(z));
-    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
-}
-
-fn lab_to_rgb_u8(lab: [f32; 3]) -> (u8, u8, u8) {
-    let fy = (lab[0] + 16.0) / 116.0;
-    let fx = fy + lab[1] / 500.0;
-    let fz = fy - lab[2] / 200.0;
-    let inv = |t: f32| {
-        let t3 = t * t * t;
-        if t3 > 0.008856 { t3 } else { (t - 16.0 / 116.0) / 7.787 }
-    };
-    let (x, y, z) = (inv(fx) * 0.95047, inv(fy), inv(fz) * 1.08883);
-    let r = linear_to_srgb(3.2404542 * x - 1.5371385 * y - 0.4985314 * z);
-    let g = linear_to_srgb(-0.9692660 * x + 1.8760108 * y + 0.0415560 * z);
-    let b = linear_to_srgb(0.0556434 * x - 0.2040259 * y + 1.0572252 * z);
-    (
-        (r * 255.0).round().clamp(0.0, 255.0) as u8,
-        (g * 255.0).round().clamp(0.0, 255.0) as u8,
-        (b * 255.0).round().clamp(0.0, 255.0) as u8,
-    )
-}
-
-#[inline]
-fn dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
-    let (x, y) = (a[0] - b[0], a[1] - b[1]);
-    x * x + y * y
-}
-
-fn nearest_center(centers: &[[f32; 2]], p: [f32; 2]) -> usize {
-    let (mut best, mut best_d) = (0usize, f32::MAX);
-    for (i, &c) in centers.iter().enumerate() {
-        let d = dist2(c, p);
-        if d < best_d { best_d = d; best = i; }
-    }
-    best
-}
-
-fn kmeans_centers(points: &[[f32; 2]], k: usize, iters: usize) -> Vec<[f32; 2]> {
-    if points.is_empty() { return Vec::new(); }
-    let k = k.min(points.len()).max(1);
-    let mut state = 0x9E37_79B9_7F4A_7C15u64;
-    let mut rnd = move || -> f64 {
-        state ^= state << 13; state ^= state >> 7; state ^= state << 17;
-        (state >> 11) as f64 / (1u64 << 53) as f64
-    };
-    let mut centers = vec![points[(rnd() * points.len() as f64) as usize % points.len()]];
-    while centers.len() < k {
-        let d: Vec<f32> = points.iter().map(|&p| centers.iter().map(|&c| dist2(p, c)).fold(f32::MAX, f32::min)).collect();
-        let total: f64 = d.iter().map(|&v| v as f64).sum();
-        if total <= 0.0 { break; }
-        let mut target = rnd() * total;
-        let mut chosen = points.len() - 1;
-        for (i, &v) in d.iter().enumerate() {
-            target -= v as f64;
-            if target <= 0.0 { chosen = i; break; }
-        }
-        centers.push(points[chosen]);
-    }
-    for _ in 0..iters {
-        let mut sum = vec![[0.0f32; 2]; centers.len()];
-        let mut cnt = vec![0usize; centers.len()];
-        for &p in points {
-            let i = nearest_center(&centers, p);
-            sum[i][0] += p[0]; sum[i][1] += p[1]; cnt[i] += 1;
-        }
-        for i in 0..centers.len() {
-            if cnt[i] > 0 { centers[i] = [sum[i][0] / cnt[i] as f32, sum[i][1] / cnt[i] as f32]; }
-        }
-    }
-    centers
-}
-
-fn separate_lightness(fg: &mut [[f32; 3]], bg: &mut [[f32; 3]], min_gap: f32) {
-    for (f, g) in fg.iter_mut().zip(bg.iter_mut()) {
-        let gap = f[0] - g[0];
-        if gap < min_gap {
-            let n = (min_gap - gap) / 2.0;
-            f[0] = (f[0] + n).min(100.0);
-            g[0] = (g[0] - n).max(0.0);
-        }
-    }
-}
-
-fn cell_colors_lab(bits: &[u8], rgb: &[u8], width: usize, cols: usize, rows: usize) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
-    let mut fg = Vec::with_capacity(cols * rows);
-    let mut bg = Vec::with_capacity(cols * rows);
-    for r in 0..rows {
-        for c in 0..cols {
-            let (mut sum_on, mut sum_off) = ([0.0f32; 3], [0.0f32; 3]);
-            let (mut n_on, mut n_off) = (0.0f32, 0.0f32);
-            for dy in 0..4 {
-                for dx in 0..2 {
-                    let i = (r * 4 + dy) * width + c * 2 + dx;
-                    let px = [rgb[i * 3] as f32 / 255.0, rgb[i * 3 + 1] as f32 / 255.0, rgb[i * 3 + 2] as f32 / 255.0];
-                    if bits[i] != 0 {
-                        for k in 0..3 { sum_on[k] += px[k]; }
-                        n_on += 1.0;
-                    } else {
-                        for k in 0..3 { sum_off[k] += px[k]; }
-                        n_off += 1.0;
+        match mode {
+            RenderMode::Sextant => {
+                for cy in 0..rows {
+                    for cx in 0..cols {
+                        let mut px = [[0u8; 3]; 6];
+                        for dy in 0..3 {
+                            let row_off = ((cy * ch + dy) * px_w + cx * 2) * 3;
+                            px[dy * 2] = [
+                                self.rgb_buf[row_off],
+                                self.rgb_buf[row_off + 1],
+                                self.rgb_buf[row_off + 2],
+                            ];
+                            px[dy * 2 + 1] = [
+                                self.rgb_buf[row_off + 3],
+                                self.rgb_buf[row_off + 4],
+                                self.rgb_buf[row_off + 5],
+                            ];
+                        }
+                        let (mask, fg, bg) = if exact {
+                            cluster_sextant_exact(&px)
+                        } else {
+                            cluster_sextant_fast(&px)
+                        };
+                        let cp = mask_to_sextant(mask);
+                        let glyph = char::from_u32(cp).unwrap_or(' ');
+                        out.push((glyph, fg, bg));
                     }
                 }
             }
-            let total = (n_on + n_off).max(1.0);
-            let mean = [(sum_on[0] + sum_off[0]) / total, (sum_on[1] + sum_off[1]) / total, (sum_on[2] + sum_off[2]) / total];
-            let on = if n_on > 0.0 { [sum_on[0] / n_on, sum_on[1] / n_on, sum_on[2] / n_on] } else { mean };
-            let off = if n_off > 0.0 { [sum_off[0] / n_off, sum_off[1] / n_off, sum_off[2] / n_off] } else { mean };
-            fg.push(rgb_to_lab(on));
-            bg.push(rgb_to_lab(off));
-        }
-    }
-    separate_lightness(&mut fg, &mut bg, MIN_LIGHTNESS_GAP);
-    let mut points: Vec<[f32; 2]> = fg.iter().map(|l| [l[1], l[2]]).collect();
-    points.extend(bg.iter().map(|l| [l[1], l[2]]));
-    let centers = kmeans_centers(&points, COLOR_CLUSTERS, 16);
-    if !centers.is_empty() {
-        for l in fg.iter_mut().chain(bg.iter_mut()) {
-            let c = centers[nearest_center(&centers, [l[1], l[2]])];
-            l[1] = c[0]; l[2] = c[1];
-        }
-        separate_lightness(&mut fg, &mut bg, MIN_LIGHTNESS_GAP);
-    }
-    (fg, bg)
-}
-
-/// Renders an RGBA frame directly into `cols * rows` terminal cells `(ch, fg_rgb, bg_rgb)`
-/// using the CLAHE + 8x8 Bayer + Blackhat/Tophat Otsu + CIE-Lab K-Means Octant pipeline.
-pub fn render_rgba_to_octant_cells(
-    rgba: &[u8],
-    src_w: usize,
-    src_h: usize,
-    cols: usize,
-    rows: usize,
-    want_color: bool,
-) -> Vec<(char, (u8, u8, u8), (u8, u8, u8))> {
-    if src_w == 0 || src_h == 0 || cols == 0 || rows == 0 || rgba.is_empty() {
-        return Vec::new();
-    }
-
-    let px_w = cols * 2;
-    let px_h = rows * 4;
-    let work_w = if src_w <= px_w * WORK_SCALE { src_w.max(px_w) } else { px_w * WORK_SCALE };
-    let work_h = if src_h <= px_h * WORK_SCALE { src_h.max(px_h) } else { px_h * WORK_SCALE };
-
-    let work_rgb = resize_area_rgba_to_rgb(rgba, src_w, src_h, work_w, work_h);
-    let (pixels, rgb) = process_work_frame(&work_rgb, work_w, work_h, px_w, px_h, want_color);
-
-    let (cell_fg, cell_bg) = if want_color {
-        cell_colors_lab(&pixels, &rgb, px_w, cols, rows)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-
-    const POSITIONS: [(usize, usize, u8); 8] = [
-        (0, 0, 0), (1, 0, 1), (0, 1, 2), (1, 1, 3),
-        (0, 2, 4), (1, 2, 5), (0, 3, 6), (1, 3, 7),
-    ];
-
-    let mut out = Vec::with_capacity(cols * rows);
-    for r in 0..rows {
-        for c in 0..cols {
-            let x = c * 2;
-            let y = r * 4;
-            let mut mask = 0u8;
-            for &(dx, dy, bit) in &POSITIONS {
-                if pixels[(y + dy) * px_w + x + dx] != 0 {
-                    mask |= 1 << bit;
+            RenderMode::Octant | RenderMode::Braille => {
+                for cy in 0..rows {
+                    for cx in 0..cols {
+                        let mut px = [[0u8; 3]; 8];
+                        for dy in 0..4 {
+                            let row_off = ((cy * ch + dy) * px_w + cx * 2) * 3;
+                            px[dy * 2] = [
+                                self.rgb_buf[row_off],
+                                self.rgb_buf[row_off + 1],
+                                self.rgb_buf[row_off + 2],
+                            ];
+                            px[dy * 2 + 1] = [
+                                self.rgb_buf[row_off + 3],
+                                self.rgb_buf[row_off + 4],
+                                self.rgb_buf[row_off + 5],
+                            ];
+                        }
+                        let (mask, fg, bg) = match (mode, exact) {
+                            (RenderMode::Octant, false) => cluster_octant_fast(&px),
+                            (RenderMode::Octant, true) => cluster_octant_exact(&px),
+                            (RenderMode::Braille, false) => cluster_braille_fast(&px),
+                            (RenderMode::Braille, true) => cluster_braille_exact(&px),
+                            _ => unreachable!(),
+                        };
+                        let cp = mask_to_glyph(mode, mask);
+                        let glyph = char::from_u32(cp).unwrap_or(' ');
+                        out.push((glyph, fg, bg));
+                    }
                 }
             }
-            let ch = char::from_u32(OCTANT_TABLE[mask as usize]).unwrap_or(' ');
-            let (fg, bg) = if want_color {
-                let idx = r * cols + c;
-                (lab_to_rgb_u8(cell_fg[idx]), lab_to_rgb_u8(cell_bg[idx]))
-            } else {
-                ((255, 241, 204), (7, 59, 99))
-            };
-            out.push((ch, fg, bg));
         }
+        out
     }
-    out
+
+    fn render_mono_c99_cells(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        px_w: usize,
+        px_h: usize,
+        mode: RenderMode,
+    ) -> Vec<(char, (u8, u8, u8), (u8, u8, u8))> {
+        let ch = mode.cell_h();
+        let n_px = px_w * px_h;
+
+        // ۱. تبدیل مستقیم RGB -> Grayscale
+        self.gray.resize(n_px, 0);
+        for i in 0..n_px {
+            let s = i * 3;
+            let r = self.rgb_buf[s] as f32;
+            let g = self.rgb_buf[s + 1] as f32;
+            let b = self.rgb_buf[s + 2] as f32;
+            self.gray[i] = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
+        }
+
+        // ۲. کشش هیستوگرام ۱٪–۹۹٪ (دقیقاً مطابق C99)
+        let lo = percentile_u8(&self.gray, 1.0) as i32;
+        let p99 = percentile_u8(&self.gray, 99.0) as i32;
+        let hi = p99.max(lo + 32);
+        let flat = ((hi - lo) < 40) && ((p99 - lo) < 8);
+
+        self.leveled.resize(n_px, 0);
+        if flat {
+            self.leveled.copy_from_slice(&self.gray);
+        } else {
+            let denom = hi - lo;
+            for (dst, &g) in self.leveled.iter_mut().zip(self.gray.iter()) {
+                *dst = (((g as i32 - lo) * 255) / denom).clamp(0, 255) as u8;
+            }
+        }
+
+        // ۳. CLAHE 8x8 (clip_limit = 2.0)
+        clahe_8x8_into(&self.leveled, px_w, px_h, 2.0, &mut self.tone);
+
+        // ۴. دیترینگ Bayer 8x8 (DITHER_AMP = 20.0)
+        self.bits.resize(n_px, 0);
+        for y in 0..px_h {
+            let row = y * px_w;
+            let brow = &BAYER8[y & 7];
+            for x in 0..px_w {
+                let b = brow[x & 7] as f32;
+                let threshold = 127.5 + DITHER_AMP * 2.0 * ((b + 0.5) / 64.0 - 0.5);
+                self.bits[row + x] = if (self.tone[row + x] as f32) > threshold { 1 } else { 0 };
+            }
+        }
+
+        // ۵. استخراج خطوط تیره و روشن با گوسی 0.6 + Blackhat/Tophat 3x3 + Otsu + Coherent Strokes
+        gaussian_blur_into(&self.tone, px_w, px_h, 0.6, &mut self.blur_tmp, &mut self.smooth);
+
+        morph_cross_3x3_into(&self.smooth, px_w, px_h, true, &mut self.morph_t1);
+        morph_cross_3x3_into(&self.morph_t1, px_w, px_h, false, &mut self.morph_t2);
+        self.blackhat.resize(n_px, 0);
+        for i in 0..n_px {
+            self.blackhat[i] = self.morph_t2[i].saturating_sub(self.smooth[i]);
+        }
+
+        morph_cross_3x3_into(&self.smooth, px_w, px_h, false, &mut self.morph_t1);
+        morph_cross_3x3_into(&self.morph_t1, px_w, px_h, true, &mut self.morph_t2);
+        self.tophat.resize(n_px, 0);
+        for i in 0..n_px {
+            self.tophat[i] = self.smooth[i].saturating_sub(self.morph_t2[i]);
+        }
+
+        let d_t = otsu_threshold(&self.blackhat).max(LINE_MIN_RESPONSE).floor() as u8;
+        let l_t = otsu_threshold(&self.tophat).max(LIGHT_LINE_MIN_RESPONSE).floor() as u8;
+        self.dark_lines.resize(n_px, 0);
+        self.light_lines.resize(n_px, 0);
+        for i in 0..n_px {
+            self.dark_lines[i] = if self.blackhat[i] > d_t { 255 } else { 0 };
+            self.light_lines[i] = if self.tophat[i] > l_t { 255 } else { 0 };
+        }
+
+        keep_coherent_strokes_into(
+            &self.dark_lines, px_w, px_h, 3, 3,
+            &mut self.bfs_visited, &mut self.bfs_qx, &mut self.bfs_qy, &mut self.bfs_comp,
+            &mut self.dark_strokes,
+        );
+        keep_coherent_strokes_into(
+            &self.light_lines, px_w, px_h, 3, 3,
+            &mut self.bfs_visited, &mut self.bfs_qx, &mut self.bfs_qy, &mut self.bfs_comp,
+            &mut self.light_strokes,
+        );
+
+        for i in 0..n_px {
+            if self.dark_strokes[i] != 0 {
+                self.bits[i] = 0;
+            } else if self.light_strokes[i] != 0 {
+                self.bits[i] = 1;
+            }
+        }
+
+        // ۶. حذف نویز نقطه‌ای تک‌سلولی 3x3
+        self.before_bits.resize(n_px, 0);
+        self.before_bits.copy_from_slice(&self.bits);
+        if px_h >= 2 && px_w >= 2 {
+            for y in 1..(px_h - 1) {
+                let r_prev = (y - 1) * px_w;
+                let r_cur = y * px_w;
+                let r_next = (y + 1) * px_w;
+                for x in 1..(px_w - 1) {
+                    let sum = self.before_bits[r_prev + x - 1]
+                        + self.before_bits[r_prev + x]
+                        + self.before_bits[r_prev + x + 1]
+                        + self.before_bits[r_cur + x - 1]
+                        + self.before_bits[r_cur + x]
+                        + self.before_bits[r_cur + x + 1]
+                        + self.before_bits[r_next + x - 1]
+                        + self.before_bits[r_next + x]
+                        + self.before_bits[r_next + x + 1];
+                    let i = r_cur + x;
+                    let b = self.before_bits[i];
+                    if b == 1 && sum == 1 {
+                        self.bits[i] = 0;
+                    } else if b == 0 && sum == 8 {
+                        self.bits[i] = 1;
+                    }
+                }
+            }
+        }
+
+        // ۷. تولید سلول‌ها با تم ثابت C99
+        let mut out = Vec::with_capacity(cols * rows);
+        for cy in 0..rows {
+            for cx in 0..cols {
+                let mut mask = 0u8;
+                for dy in 0..ch {
+                    let row_px = (cy * ch + dy) * px_w + cx * 2;
+                    if self.bits[row_px] != 0 {
+                        mask |= 1u8 << (dy * 2);
+                    }
+                    if self.bits[row_px + 1] != 0 {
+                        mask |= 1u8 << (dy * 2 + 1);
+                    }
+                }
+                let cp = mask_to_glyph(mode, mask);
+                let glyph = char::from_u32(cp).unwrap_or(' ');
+                out.push((glyph, MONO_FG, MONO_BG));
+            }
+        }
+        out
+    }
 }

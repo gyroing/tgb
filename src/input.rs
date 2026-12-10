@@ -4,7 +4,11 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TermEvent {
-    ToggleLang,         // Ctrl+Space ONLY (0x00 / CSI 32;5u / CSI 27;5;32~)
+    ToggleLang,         // Ctrl+Space (0x00 / CSI 32;5u / CSI 27;5;32~)
+    ToggleTextMode,     // Ctrl+T (0x14) or F2 (global PIX <-> TXT switch)
+    ForceRedraw,        // Ctrl+L (0x0c)
+    CtrlC,              // Ctrl+C (0x03)
+    QuitApp,            // Ctrl+Q (0x11)
     ClearLine,          // Ctrl+U (0x15) in URL/Input bars
     Escape,             // Standalone Esc
     Enter,              // CR / LF
@@ -56,10 +60,10 @@ pub enum TermEvent {
     ZoomIn,             // Alt+Shift+= / Alt+Shift++
     ZoomOut,            // Alt+Shift+- / Alt+Shift+_
     ZoomReset,          // Alt+Shift+0 / Alt+Shift+)
-    TogglePureBlack,    // Alt+Shift+Y
+    ToggleColorMono,    // Alt+Shift+Y
     ToggleUserAgent,    // Alt+Shift+A
     OpenHelpHtml,       // Alt+Shift+F1 / Alt+Shift+?
-    OpenImageAlbum,     // Alt+Shift+I (Fullscreen Image Album with Left/Right arrows)
+    OpenImageAlbum,     // Alt+Shift+I
 }
 
 pub struct TermGuard {
@@ -157,10 +161,21 @@ fn map_alt_shift_codepoint(cp: u32) -> Option<TermEvent> {
         '+' | '=' => Some(TermEvent::ZoomIn),
         '-' | '_' => Some(TermEvent::ZoomOut),
         '0' | ')' => Some(TermEvent::ZoomReset),
-        'Y' | 'y' => Some(TermEvent::TogglePureBlack),
+        'Y' | 'y' => Some(TermEvent::ToggleColorMono),
         'A' | 'a' => Some(TermEvent::ToggleUserAgent),
         'I' | 'i' => Some(TermEvent::OpenImageAlbum),
         '?' | '/' => Some(TermEvent::OpenHelpHtml),
+        _ => None,
+    }
+}
+
+fn map_plain_codepoint(cp: u32) -> Option<TermEvent> {
+    match cp {
+        13 | 10 => Some(TermEvent::Enter),
+        9 => Some(TermEvent::TabKey),
+        27 => Some(TermEvent::Escape),
+        127 | 8 => Some(TermEvent::Backspace),
+        c if c >= 32 => char::from_u32(c).map(TermEvent::Char),
         _ => None,
     }
 }
@@ -229,7 +244,6 @@ impl InputReader {
                     self.queue.push_back(TermEvent::BracketedPaste(text));
                     continue;
                 } else {
-                    // Keep last 5 bytes in case ESC[201~ is split across reads
                     if self.buf.len() > 5 {
                         let take = self.buf.len() - 5;
                         self.paste_buf.extend_from_slice(&self.buf[..take]);
@@ -241,15 +255,39 @@ impl InputReader {
 
             let b0 = self.buf[0];
 
-            // 2. Ctrl+Space -> 0x00 (ONLY single-byte Ctrl shortcut)
+            // 2. Global Ctrl shortcuts
             if b0 == 0x00 {
                 self.buf.remove(0);
                 self.esc_since = None;
                 self.queue.push_back(TermEvent::ToggleLang);
                 continue;
             }
+            if b0 == 0x03 {
+                self.buf.remove(0);
+                self.esc_since = None;
+                self.queue.push_back(TermEvent::CtrlC);
+                continue;
+            }
+            if b0 == 0x0c {
+                self.buf.remove(0);
+                self.esc_since = None;
+                self.queue.push_back(TermEvent::ForceRedraw);
+                continue;
+            }
+            if b0 == 0x11 {
+                self.buf.remove(0);
+                self.esc_since = None;
+                self.queue.push_back(TermEvent::QuitApp);
+                continue;
+            }
+            if b0 == 0x14 {
+                self.buf.remove(0);
+                self.esc_since = None;
+                self.queue.push_back(TermEvent::ToggleTextMode);
+                continue;
+            }
 
-            // 3. ESC sequences (CSI, SS3, Bracketed Paste, Alt+Shift+<Key>, standalone Esc)
+            // 3. ESC sequences
             if b0 == 0x1b {
                 if self.buf.len() == 1 {
                     match self.esc_since {
@@ -257,7 +295,7 @@ impl InputReader {
                             self.esc_since = Some(Instant::now());
                             break;
                         }
-                        Some(t) if t.elapsed() < Duration::from_millis(40) => {
+                        Some(t) if t.elapsed() < Duration::from_millis(35) => {
                             break;
                         }
                         Some(_) => {
@@ -305,7 +343,6 @@ impl InputReader {
 
                 // CSI sequence: ESC [ ... final_byte (0x40..=0x7E)
                 if b1 == b'[' {
-                    // Wait if ESC[200~ might still be arriving
                     if self.buf.len() < 6 && b"\x1b[200~".starts_with(&self.buf) {
                         break;
                     }
@@ -314,7 +351,6 @@ impl InputReader {
                         end += 1;
                     }
                     if end >= self.buf.len() {
-                        // Incomplete CSI sequence; wait for more bytes (unless absurdly long)
                         if self.buf.len() > 64 {
                             self.buf.drain(..2);
                             continue;
@@ -330,7 +366,7 @@ impl InputReader {
                     continue;
                 }
 
-                // SS3 sequence: ESC O <byte> (e.g. F1 = ESC O P, Home/End on some terminals)
+                // SS3 sequence: ESC O <byte> (F1=P, F2=Q, Home=H, End=F)
                 if b1 == b'O' {
                     if self.buf.len() < 3 {
                         break;
@@ -341,12 +377,13 @@ impl InputReader {
                         b'H' => self.queue.push_back(TermEvent::Home),
                         b'F' => self.queue.push_back(TermEvent::End),
                         b'P' => self.queue.push_back(TermEvent::OpenHelpHtml),
+                        b'Q' => self.queue.push_back(TermEvent::ToggleTextMode),
                         _ => {}
                     }
                     continue;
                 }
 
-                // 2-byte ESC + <char> (Alt+Shift+<Key> or Termux Alt+<Key>)
+                // 2-byte ESC + <char>
                 self.buf.drain(..2);
                 if let Some(ev) = map_alt_shift_codepoint(b1 as u32) {
                     self.queue.push_back(ev);
@@ -382,7 +419,7 @@ impl InputReader {
                 continue;
             }
 
-            // 5. UTF-8 character (ASCII or native Persian/Unicode from Android/OS keyboard)
+            // 5. UTF-8 character
             let need_len = utf8_char_len(b0);
             if self.buf.len() < need_len {
                 break;
@@ -400,7 +437,7 @@ impl InputReader {
 }
 
 fn parse_csi(params: &str, final_byte: u8) -> Option<TermEvent> {
-    // SGR Mouse: ESC [ < btn ; col ; row M/m (handles modifier bits 4/8/16 and ignores drag bit 32)
+    // SGR Mouse: ESC [ < btn ; col ; row M/m
     if let Some(sgr) = params.strip_prefix('<') {
         let mut parts = sgr.split(';');
         let btn: u32 = parts.next()?.parse().ok()?;
@@ -433,13 +470,18 @@ fn parse_csi(params: &str, final_byte: u8) -> Option<TermEvent> {
         let mods = mod_val.saturating_sub(1);
         let has_ctrl = (mods & 4) != 0;
         let has_alt = (mods & 2) != 0;
-        if cp == 32 && has_ctrl {
-            return Some(TermEvent::ToggleLang);
+        if has_ctrl {
+            if cp == 32 { return Some(TermEvent::ToggleLang); }
+            if cp == b't' as u32 || cp == b'T' as u32 { return Some(TermEvent::ToggleTextMode); }
+            if cp == b'l' as u32 || cp == b'L' as u32 { return Some(TermEvent::ForceRedraw); }
+            if cp == b'c' as u32 || cp == b'C' as u32 { return Some(TermEvent::CtrlC); }
+            if cp == b'q' as u32 || cp == b'Q' as u32 { return Some(TermEvent::QuitApp); }
+            return None;
         }
         if has_alt {
             return map_alt_shift_codepoint(cp);
         }
-        return None;
+        return map_plain_codepoint(cp);
     }
 
     // xterm modifyOtherKeys: ESC [ 27 ; <mod> ; <codepoint> ~
@@ -451,13 +493,18 @@ fn parse_csi(params: &str, final_byte: u8) -> Option<TermEvent> {
         let mods = mod_val.saturating_sub(1);
         let has_ctrl = (mods & 4) != 0;
         let has_alt = (mods & 2) != 0;
-        if cp == 32 && has_ctrl {
-            return Some(TermEvent::ToggleLang);
+        if has_ctrl {
+            if cp == 32 { return Some(TermEvent::ToggleLang); }
+            if cp == b't' as u32 || cp == b'T' as u32 { return Some(TermEvent::ToggleTextMode); }
+            if cp == b'l' as u32 || cp == b'L' as u32 { return Some(TermEvent::ForceRedraw); }
+            if cp == b'c' as u32 || cp == b'C' as u32 { return Some(TermEvent::CtrlC); }
+            if cp == b'q' as u32 || cp == b'Q' as u32 { return Some(TermEvent::QuitApp); }
+            return None;
         }
         if has_alt {
             return map_alt_shift_codepoint(cp);
         }
-        return None;
+        return map_plain_codepoint(cp);
     }
 
     // Ctrl+Space legacy CSI 32;5~
@@ -465,7 +512,7 @@ fn parse_csi(params: &str, final_byte: u8) -> Option<TermEvent> {
         return Some(TermEvent::ToggleLang);
     }
 
-    // Modified arrows / F1 (Alt+Shift modifier is ;4 or ;8 or ;3)
+    // Modified arrows / F1 / F2
     if let Some((first, mod_part)) = params.split_once(';') {
         let mod_val: u32 = mod_part.split(':').next().and_then(|s| s.parse().ok()).unwrap_or(1);
         let mods = mod_val.saturating_sub(1);
@@ -475,12 +522,12 @@ fn parse_csi(params: &str, final_byte: u8) -> Option<TermEvent> {
                 (_, b'C') => return Some(TermEvent::TabNext),
                 (_, b'D') => return Some(TermEvent::TabPrev),
                 ("1", b'P') | ("11", b'~') => return Some(TermEvent::OpenHelpHtml),
+                ("1", b'Q') | ("12", b'~') => return Some(TermEvent::ToggleTextMode),
                 _ => {}
             }
         }
     }
 
-    // Normalize default modifier ";1" (e.g., "1;1H", "5;1~", "6;1~") emitted by Termux & modern terminals
     let base_param = params.strip_suffix(";1").unwrap_or(params);
     match (base_param, final_byte) {
         ("" | "1", b'A') => Some(TermEvent::ArrowUp),
@@ -489,6 +536,8 @@ fn parse_csi(params: &str, final_byte: u8) -> Option<TermEvent> {
         ("" | "1", b'D') => Some(TermEvent::ArrowLeft),
         ("" | "1", b'H') | ("1", b'~') | ("7", b'~') => Some(TermEvent::Home),
         ("" | "1", b'F') | ("4", b'~') | ("8", b'~') => Some(TermEvent::End),
+        ("" | "1", b'P') | ("11", b'~') => Some(TermEvent::OpenHelpHtml),
+        ("" | "1", b'Q') | ("12", b'~') => Some(TermEvent::ToggleTextMode),
         ("5", b'~') => Some(TermEvent::PageUp),
         ("6", b'~') => Some(TermEvent::PageDown),
         ("3", b'~') => Some(TermEvent::Delete),
